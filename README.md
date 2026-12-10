@@ -1,12 +1,11 @@
 # terrafound
 
-Rebuild lost Terraform or OpenTofu state from your code and your cloud account.
+terrafound rebuilds Terraform or OpenTofu state from your code and your AWS account.
 
-If your state is gone (deleted bucket, corrupted file, or a backend like HCP Terraform that you
-can't reach), your infrastructure is still running and your `.tf` code still describes it. What's
-missing is the map between the two: which real object each resource address points to. terrafound
-rebuilds that map, imports everything into a fresh state file, and tells you exactly what the
-resulting plan would still change.
+If a state file is lost or stuck in a backend you can't reach (such as HCP Terraform during an
+outage), the resources still exist and your `.tf` files still describe them. Because the state
+file only maps resource addresses to real object IDs, terrafound finds those IDs and imports them
+into a new state file. It writes a report listing every change the next plan still shows.
 
 ```sh
 uvx terrafound rebuild ./infra/prod --var-file prod.tfvars --from old-ci-logs/*.txt
@@ -14,48 +13,42 @@ uvx terrafound rebuild ./infra/prod --var-file prod.tfvars --from old-ci-logs/*.
 
 ## How it works
 
-1. **Enumerate.** Plan the configuration against an empty local state. Every resource shows up
-   as "to create", with `count`, `for_each` and modules expanded and every known argument value.
-2. **Resolve an import ID for each address**, from the cheapest and most exact source to the
-   least:
-   - `--ids`: pairs you supply by hand.
-   - `--from`: old plan/apply logs (every `Refreshing state... [id=...]` line), old state files,
-     and `terraform show -json` plan files. CI logs from GitHub Actions, GitLab or Atlantis usually
-     cover everything.
-   - Rules: about 90 resource types whose import ID follows from config (bucket names, role
-     names, `role/policy_arn`, Route 53 record IDs, and so on).
-   - Read-only lookups: AWS Describe/List APIs and the tagging API (VPC by CIDR and tags, subnet by
-     VPC and CIDR, security group by name, ACM certificate by domain, CloudFront by aliases, KMS key
-     through its alias, ...), plus Datadog and Vercel.
-3. **Import without touching infrastructure.** Resolved IDs go into `import {}` blocks and one
-   targeted plan. terrafound applies that plan only if every change in it is a no-op import.
-   Anything else (an import that would also update, or a dependency that would be created) falls
-   back to `terraform import`, which only writes state.
-4. **Repeat.** Imported parents make their children's IDs known (a subnet's `vpc_id`, a policy
-   attachment's `policy_arn`), so the next round resolves more.
-5. **Recover local-only values.** `random_password`, `random_id` and friends have no remote
-   object, and importing them wrong rotates whatever uses them. terrafound imports each with a
-   sentinel value, plans, and reads the real value from the consumer's live value at the
-   sentinel's position (an SSM parameter, a secret, a connection string). Missing required
-   variables get the same treatment, so workspace variables that only lived in HCP Terraform
-   come back too.
-6. **Verify.** A final full plan, summarized in `report.md`: what would still be created,
-   updated or replaced, and why.
+1. Plans your config against an empty state so every resource shows up as a create, with `count`,
+   `for_each`, and modules expanded.
+2. Looks up an import ID for each address in this order:
+   - Your own list, passed via `--ids`.
+   - Prior output passed via `--from`. `Refreshing state... [id=...]` lines in old CI logs give
+     exact IDs; old state files and plan JSON work as well.
+   - Rules for about 90 resource types whose ID can be derived directly from config (such as a
+     bucket name, a role name, or `role/policy_arn`).
+   - Read-only AWS API calls, like finding a subnet by VPC and CIDR or a KMS key by alias. A few
+     Datadog and Vercel resource types are also covered.
+3. Imports the IDs it found. It writes them as `import {}` blocks and generates a single plan,
+   applying that plan only if every entry in it is a no-op import. Any resource that would also
+   change falls back to `terraform import`, which updates state and nothing else.
+4. Plans again. Importing parent resources unlocks child IDs (a subnet needs its VPC ID first).
+   This repeats until a pass finds nothing new.
+5. Recovers values that only exist in state. A `random_password` has no cloud object behind it,
+   and importing the wrong value rotates every secret derived from it. terrafound imports a
+   marker value and runs a plan, which makes SSM parameters or secrets using that password show
+   up as updates. Where the planned string contains the marker, the live string contains the
+   actual password. Missing required variables work the same way, which usually recovers HCP
+   Terraform workspace variables.
+6. Runs a final plan and writes `report.md` and `report.json`.
 
-The state is written to a local scratch file (`terrafound-out/<dir>/terraform.tfstate`). Your
-configuration's backend is overridden only for the run, through a temporary
-`terrafound_override.tf` that's removed on exit.
+State is written to `terrafound-out/<dir>/terraform.tfstate`. While running, terrafound drops a
+temporary `terrafound_override.tf` into your root module to point the backend at that file, and
+deletes it on exit.
 
 ## Safety
 
-- Needs only read access to your cloud. `plan`, `import` and the lookups are all read-only.
-- Never applies anything except a saved plan it has checked is entirely no-op imports.
-- Never edits your `.tf` files.
+- Only needs read access to your cloud account. Plans, imports, and API lookups are read-only.
+- Never runs `apply` on anything except a saved plan of no-op imports.
+- Does not edit your `.tf` files.
 - `terrafound push` refuses to overwrite an existing S3 object.
-- The rebuilt state, `recovered.tfvars.json` and the output directory contain secrets. Treat them
-  like your old state.
+- The new state file and `recovered.tfvars.json` contain secrets. Treat them like your old state.
 
-## Moving to S3
+## Move the state to S3
 
 ```sh
 terrafound push terrafound-out/prod/terraform.tfstate s3://my-tf-state/prod/terraform.tfstate
@@ -75,15 +68,17 @@ terraform {
 }
 ```
 
-Replace your `cloud {}` or `backend "remote"` block with it, run `terraform init -reconfigure`,
-then `terraform plan` and check it matches the report before you apply anything.
+Replace your `cloud {}` or `backend "remote"` block with that output. Run
+`terraform init -reconfigure` and `terraform plan`, and only apply once the plan matches the
+report.
 
-## Using it with an agent
+## Use it with an agent
 
-`skills/terrafound/SKILL.md` is an agent skill (Claude Code, Codex, Cursor, Indent and others
-that read `SKILL.md`). terrafound handles the bulk; the agent handles the tail: choosing between
-ambiguous candidates, finding IDs for unusual resource types, and explaining what each remaining
-plan change means. Copy the folder into your agent's skills directory.
+`skills/terrafound/SKILL.md` is a skill for agents that support `SKILL.md` files (Claude Code,
+Codex, Cursor, and Indent). Copy the folder into your agent's skills directory. terrafound
+resolves most resources on its own; the agent works through the remainder of the report. It picks
+between candidates when multiple objects match, looks up IDs for resource types terrafound
+doesn't know about, and explains what each leftover plan change means.
 
 ## Options
 
@@ -101,24 +96,26 @@ terrafound harvest FILE...   print address -> ID pairs found in logs/state/plans
 terrafound push STATE s3://bucket/key [--force] [--kms-key-id K]
 ```
 
-Rerunning `rebuild` with the same `--out` resumes from the state already written.
+Run `rebuild` again with the same `--out` directory to resume from the state already written
+there.
 
 ## Limits
 
-- The configuration has to plan. If `count`/`for_each` depends on values only known after apply,
-  plan fails on empty state; supply those resources' IDs with `--ids` via a partial config, or
-  temporarily hardcode the keys.
-- `tls_private_key` and other local-only resources with no import support are regenerated.
-- Write-only arguments (RDS `master_password`, ElastiCache `auth_token`) can't be read back, so
-  the plan shows them as updates. Applying those rotates the credential.
-- AWS lookups cover the common types. Other providers get rules and log harvesting, and the
-  agent skill covers the rest.
+- Your config has to be able to plan. A `count` or `for_each` that depends on computed values
+  from another resource will fail against an empty state. Pass those IDs with `--ids`, or
+  hardcode the keys for the run.
+- `tls_private_key` cannot be imported. Terraform will create a new key.
+- AWS does not return write-only arguments such as RDS `master_password` or ElastiCache
+  `auth_token`. The plan will show them as updates, and applying those updates rotates the
+  credential.
+- AWS lookups cover the common types. For other providers, terrafound uses rules and old logs,
+  and the agent skill covers what is left.
 
 ## Development
 
 ```sh
 uv venv && uv pip install -e '.[test]'
-tests/e2e/run.sh terraform   # applies a fixture against moto, deletes state, rebuilds, checks
+tests/e2e/run.sh terraform   # apply a fixture against moto, delete the state, rebuild, compare
 tests/e2e/run.sh tofu
 ```
 
