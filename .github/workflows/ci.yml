@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv && uv pip install -e '.[test]'
+      - name: pytest
+        run: |
+          set +e
+          .venv/bin/pytest -q tests --ignore=tests/e2e
+          code=$?
+          [ $code -eq 0 ] || [ $code -eq 5 ]
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tf: [terraform, tofu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv && uv pip install -e '.[test]'
+      - if: matrix.tf == 'terraform'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.14.9"
+          terraform_wrapper: false
+      - if: matrix.tf == 'tofu'
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: "1.13.10"
+          tofu_wrapper: false
+      - run: tests/e2e/run.sh ${{ matrix.tf }}
