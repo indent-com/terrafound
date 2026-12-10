@@ -11,6 +11,8 @@ into a new state file. It writes a report listing every change the next plan sti
 uvx terrafound rebuild ./infra/prod --var-file prod.tfvars --from old-ci-logs/*.txt
 ```
 
+terrafound currently focuses on AWS. Other providers get log harvesting and a few lookups.
+
 ## How it works
 
 1. Plans your config against an empty state so every resource shows up as a create, with `count`,
