@@ -19,6 +19,9 @@ OWN_FILES = {"terrafound_override.tf", "terrafound_imports.tf", "terrafound_outp
 
 _BLOCK = re.compile(r'(?m)^[ \t]*(resource|data|provider|module|terraform)\b[ \t]*((?:"[^"]*"[ \t]*)*)\{')
 _LABELS = re.compile(r'"([^"]*)"')
+# A request to HCP: a URL or a bare hostname argument. Strings such as the OIDC condition key
+# "app.terraform.io:sub" in a policy document name the host without calling it.
+_HCP_REQUEST = re.compile(r'https?://app\.terraform\.io\b|"app\.terraform\.io/?"')
 
 
 @dataclass
@@ -71,20 +74,28 @@ def _module_dirs(root: Path) -> list[Path]:
     return seen
 
 
+def _is_override(f: Path) -> bool:
+    return f.name == "override.tf" or f.name.endswith("_override.tf")
+
+
 def check(root: Path, workspace: str | None = None) -> list[Blocked]:
     out: list[Blocked] = []
     root = root.resolve()
     for d in _module_dirs(root):
-        for f in sorted(d.glob("*.tf")):
-            if f.name in OWN_FILES:
-                continue
+        files = [f for f in sorted(d.glob("*.tf")) if f.name not in OWN_FILES]
+        overridden = set()
+        for f in filter(_is_override, files):
+            for m in _BLOCK.finditer(strip_comments(f.read_text(errors="replace"))):
+                if m.group(1) in ("data", "module", "provider"):
+                    overridden.add((m.group(1), *_LABELS.findall(m.group(2))))
+        for f in files:
             rel = str(f.relative_to(root)) if f.is_relative_to(root) else str(f)
             text = strip_comments(f.read_text(errors="replace"))
-            out += _check_file(rel, text, workspace)
+            out += _check_file(rel, text, workspace, set() if _is_override(f) else overridden)
     return out
 
 
-def _check_file(rel: str, text: str, workspace: str | None) -> list[Blocked]:
+def _check_file(rel: str, text: str, workspace: str | None, overridden: set = frozenset()) -> list[Blocked]:
     out: list[Blocked] = []
 
     def add(kind: str, pos: int, message: str, fatal: bool) -> None:
@@ -94,6 +105,8 @@ def _check_file(rel: str, text: str, workspace: str | None) -> list[Blocked]:
         kind, labels = m.group(1), _LABELS.findall(m.group(2))
         body, _ = block_body(text, m.end() - 1)
         name = ".".join(labels)
+        if (kind, *labels) in overridden:
+            continue
         if kind == "module":
             src = re.search(r'(?m)^[ \t]*source[ \t]*=[ \t]*"([^"]*)"', body)
             if src and src.group(1).startswith(HCP_HOST + "/"):
@@ -108,7 +121,7 @@ def _check_file(rel: str, text: str, workspace: str | None) -> list[Blocked]:
             add("tfe_usage", m.start(), f"`{'data.' if kind == 'data' else ''}{name}` uses the HCP Terraform API.", True)
         elif kind == "provider" and labels[:1] == ["tfe"]:
             add("tfe_usage", m.start(), 'provider "tfe" uses the HCP Terraform API.', True)
-        if kind in ("data", "provider") and HCP_HOST in body and not (
+        if kind in ("data", "provider") and _HCP_REQUEST.search(body) and not (
                 kind == "data" and labels[:1] == ["terraform_remote_state"]) and labels[:1] != ["tfe"]:
             add("hcp_call", m.start(), f"`{'data.' if kind == 'data' else 'provider '}{name}` calls {HCP_HOST}, which "
                 "is unreachable; the plan would hang and then fail.", True)

@@ -79,3 +79,26 @@ def test_clean_config_has_no_findings(tmp_path):
     (tmp_path / ".terraform.lock.hcl").write_text("")
     (tmp_path / "terrafound_override.tf").write_text('terraform {\n  backend "local" {}\n}\n')
     assert check(tmp_path) == []
+
+
+def test_hcp_host_in_a_policy_condition_is_not_a_call(tmp_path):
+    (tmp_path / "main.tf").write_text('''data "aws_iam_policy_document" "trust" {
+  statement {
+    condition {
+      test     = "StringEquals"
+      variable = "app.terraform.io:aud"
+      values   = ["aws.workload.identity"]
+    }
+  }
+}
+''')
+    (tmp_path / ".terraform.lock.hcl").write_text("")
+    assert check(tmp_path) == []
+
+
+def test_overridden_block_is_not_reported(tmp_path):
+    (tmp_path / "main.tf").write_text('data "tls_certificate" "tfc" {\n  url = "https://app.terraform.io"\n}\n')
+    (tmp_path / ".terraform.lock.hcl").write_text("")
+    assert [b.kind for b in check(tmp_path)] == ["hcp_call"]
+    (tmp_path / "fix_override.tf").write_text('data "tls_certificate" "tfc" {\n  url     = null\n  content = "x"\n}\n')
+    assert check(tmp_path) == []
