@@ -294,6 +294,10 @@ RULES: dict[str, Rule] = {
     "aws_dynamodb_table": attr("name"),
     # CloudFront
     "aws_cloudfront_function": attr("name"),
+    # The state `id` of these is only part of the import ID. It's known in an old state file, not in a plan.
+    "aws_wafv2_ip_set": fmt("{id}/{name}/{scope}"),
+    "aws_wafv2_web_acl": fmt("{id}/{name}/{scope}"),
+    "aws_service_discovery_private_dns_namespace": fmt("{id}:{vpc}"),
     # Misc
     "aws_backup_vault": attr("name"),
     "aws_accessanalyzer_analyzer": attr("analyzer_name"),
@@ -327,6 +331,9 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_acm_certificate_validation",
     "aws_s3_bucket_acl",
     "aws_secretsmanager_secret_version",
+    "aws_wafv2_ip_set",
+    "aws_wafv2_web_acl",
+    "aws_service_discovery_private_dns_namespace",
     "random_password",
     "random_string",
     "tls_private_key",

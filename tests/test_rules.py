@@ -84,9 +84,18 @@ def test_every_rule_is_callable_with_empty_values():
 def test_synthetic_id_types_have_rules_where_possible():
     for t in ("aws_iam_role_policy_attachment", "aws_security_group_rule", "aws_route", "aws_route_table_association",
               "aws_lambda_permission", "aws_cloudwatch_event_target", "aws_s3_bucket_acl",
-              "aws_secretsmanager_secret_version"):
+              "aws_secretsmanager_secret_version", "aws_wafv2_ip_set", "aws_wafv2_web_acl",
+              "aws_service_discovery_private_dns_namespace"):
         assert t in STATE_ID_NOT_IMPORTABLE
         assert t in RULES
+
+
+def test_import_ids_from_old_state_that_a_plan_cant_give():
+    waf = {"id": "a1b2", "name": "office", "scope": "REGIONAL"}
+    assert rule_id("aws_wafv2_ip_set", waf, None, CTX) == "a1b2/office/REGIONAL"
+    assert rule_id("aws_wafv2_web_acl", waf, {"id": True}, CTX) is None
+    ns = {"id": "ns-1", "vpc": "vpc-1", "name": "internal.example.com"}
+    assert rule_id("aws_service_discovery_private_dns_namespace", ns, None, CTX) == "ns-1:vpc-1"
 
 
 def test_secret_ids_are_redacted():
