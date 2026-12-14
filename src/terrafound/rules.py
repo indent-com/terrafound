@@ -340,6 +340,9 @@ RULES: dict[str, Rule] = {
     "datadog_logs_metric": attr("name"),
     "datadog_spans_metric": attr("name"),
     "datadog_metric_metadata": attr("metric"),
+    # Tailscale: a service's name (`svc:...`) is its ID; a logstream configuration's ID is its log type
+    "tailscale_service": attr("name"),
+    "tailscale_logstream_configuration": attr("log_type"),
 }
 RULES = {k: v for k, v in RULES.items() if v is not None}
 
@@ -395,8 +398,10 @@ def shown_id(type_: str, rid: str | None) -> str | None:
     return f"<redacted, {len(rid)} characters>"
 
 
-# Local-only resources that cannot be imported at all.
-UNRECOVERABLE = {"tls_private_key", "tls_self_signed_cert", "tls_cert_request", "tls_locally_signed_cert"}
+# Resources that cannot be imported at all, so applying creates a new one. Most are local-only;
+# tailscale_aws_external_id is minted by the Tailscale API, which has no way to read one back.
+UNRECOVERABLE = {"tls_private_key", "tls_self_signed_cert", "tls_cert_request", "tls_locally_signed_cert",
+                 "tailscale_aws_external_id"}
 
 
 def rule_id(type_: str, values: dict, unknown: dict | None, ctx: Ctx) -> str | None:
