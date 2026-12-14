@@ -76,6 +76,55 @@ def _tags_only_differ_in_state(attrs: dict, p: Pending) -> bool:
             and (attrs.get("tags") or {}) != want)
 
 
+# Arguments that import writes in a different form from the config (an ARN where the config passes a
+# name, or the reverse). The provider keeps whichever form state has, so a forced-new one plans a replace
+# of an object that didn't change. Both forms name the same object, so state takes the config's.
+SAME_OBJECT: dict[str, list[str]] = {
+    "aws_ecs_service": ["cluster", "task_definition"],
+}
+
+
+def same_object(have: object, want: object) -> bool:
+    """True when `have` and `want` differ only in form: one is an ARN whose resource part ends in
+    `/<the other>` (`...:cluster/main` and `main`, `...:task-definition/app:7` and `app:7`)."""
+    if not isinstance(have, str) or not isinstance(want, str) or not have or not want or have == want:
+        return False
+    for arn, short in ((have, want), (want, have)):
+        if arn.startswith("arn:") and not short.startswith("arn:") and arn.split(":", 5)[-1].endswith("/" + short):
+            return True
+    return False
+
+
+def respell(tf: Terraform, pendings: dict[str, Pending], addresses: set[str]) -> int:
+    """Write SAME_OBJECT arguments in the config's form, in `attributes` and in `identity`. The provider
+    recomputes identity from the attributes on refresh, so changing only one fails the next plan with
+    "Unexpected Identity Change"."""
+    st = tf.read_state()
+    if not st:
+        return 0
+    insts = state_instances(st)
+    changed = 0
+    for a in addresses:
+        p = pendings.get(a)
+        if not p or a not in insts or p.type not in SAME_OBJECT:
+            continue
+        inst = insts[a][1]
+        attrs = inst.setdefault("attributes", {})
+        ident = inst.get("identity")
+        for k in SAME_OBJECT[p.type]:
+            want = p.after.get(k)
+            if p.after_unknown.get(k) is True or not same_object(attrs.get(k), want):
+                continue
+            if isinstance(ident, dict) and ident.get(k) == attrs.get(k):
+                ident[k] = want
+            attrs[k] = want
+            tf.state_edits.setdefault(a, set()).add(k)
+            changed += 1
+    if changed:
+        tf.write_state(st)
+    return changed
+
+
 def patch(tf: Terraform, pendings: dict[str, Pending], addresses: set[str]) -> int:
     st = tf.read_state()
     if not st:
@@ -104,4 +153,4 @@ def patch(tf: Terraform, pendings: dict[str, Pending], addresses: set[str]) -> i
             changed += 1
     if changed:
         tf.write_state(st)
-    return changed
+    return changed + respell(tf, pendings, addresses)

@@ -267,19 +267,24 @@ def _remember_local_values(tf: Terraform, out: Path, local: dict, imported: dict
 
 def _patch_from_plan(tf: Terraform, plan: dict) -> int:
     """Apply the state-only and tags patches to every in-place update in `plan`, whatever imported the
-    resource (an earlier run, --ids, the import fallback). Returns how many arguments changed."""
+    resource (an earlier run, --ids, the import fallback), and fix the form of SAME_OBJECT arguments on
+    updates and replaces. State-only patches stay off replaces: `force_destroy` set on a resource that is
+    about to be replaced would change what destroying it does. Returns how many arguments changed."""
     from .plan import Pending
-    from .stateonly import patch
+    from .stateonly import patch, respell
 
-    pendings = {}
+    updates, replaces = {}, {}
     for rc in plan.get("resource_changes", []):
         ch = rc.get("change") or {}
         pa = A.try_parse(rc.get("address", ""))
-        if rc.get("mode") != "managed" or ch.get("actions") != ["update"] or pa is None:
+        acts = sorted(ch.get("actions") or [])
+        if rc.get("mode") != "managed" or pa is None or acts not in (["update"], ["create", "delete"]):
             continue
-        pendings[rc["address"]] = Pending(rc["address"], pa, rc["type"], rc.get("provider_name", ""),
-                                          ch.get("after") or {}, ch.get("after_unknown") or {}, None, None)
-    return patch(tf, pendings, set(pendings)) if pendings else 0
+        p = Pending(rc["address"], pa, rc["type"], rc.get("provider_name", ""), ch.get("after") or {},
+                    ch.get("after_unknown") or {}, None, None)
+        (updates if acts == ["update"] else replaces)[rc["address"]] = p
+    n = patch(tf, updates, set(updates)) if updates else 0
+    return n + (respell(tf, replaces, set(replaces)) if replaces else 0)
 
 
 def _notes(tf: Terraform, region_guesses: dict[str, str] | None = None) -> list[str]:

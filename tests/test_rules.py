@@ -75,6 +75,8 @@ CTX = Ctx(account_id="111122223333", partition="aws", region="us-east-1")
         ("aws_sesv2_email_identity_mail_from_attributes", {"email_identity": "example.com"}, "example.com"),
         ("tailscale_service", {"name": "svc:db", "ports": ["tcp:5432"]}, "svc:db"),
         ("tailscale_logstream_configuration", {"log_type": "network", "destination_type": "s3"}, "network"),
+        ("aws_ecs_service", {"cluster": "main", "name": "web"}, "main/web"),
+        ("aws_ecs_service", {"cluster": "arn:aws:ecs:us-east-1:111122223333:cluster/main", "name": "web"}, "main/web"),
     ],
 )
 def test_rule(type_, values, want):
@@ -96,6 +98,7 @@ def test_rule(type_, values, want):
         # The share is not imported yet.
         ("aws_ram_principal_association", {"principal": "222233334444"}, {"resource_share_arn": True}),
         ("aws_glue_catalog_table", {"name": "flows"}, {"database_name": True}),
+        ("aws_ecs_service", {"name": "web"}, {"cluster": True}),
     ],
 )
 def test_rule_needs_known_values(type_, values, unknown):

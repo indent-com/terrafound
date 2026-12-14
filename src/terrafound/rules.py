@@ -204,6 +204,14 @@ def glue_catalog_table(v: V, c: Ctx) -> str | None:
     return f"{catalog}:{db}:{name}" if catalog and db and name else None
 
 
+def ecs_service(v: V, c: Ctx) -> str | None:
+    # The importer splits `cluster-name/service-name` on "/", so a cluster ARN has to become its name.
+    cluster, name = v["cluster"], v["name"]
+    if not isinstance(cluster, str) or not name:
+        return None
+    return f"{cluster.rsplit('/', 1)[-1] if cluster.startswith('arn:') else cluster}/{name}"
+
+
 def budgets(v: V, c: Ctx) -> str | None:
     name = v["name"]
     acct = v["account_id"] or c.account_id
@@ -285,6 +293,7 @@ RULES: dict[str, Rule] = {
     "aws_ecs_account_setting_default": attr("name"),
     "aws_autoscaling_group": attr("name"),
     "aws_ec2_instance_state": attr("instance_id"),
+    "aws_ecs_service": ecs_service,
     "aws_lambda_function": attr("function_name"),
     "aws_lambda_permission": lambda_permission,
     "aws_lambda_alias": fmt("{function_name}/{name}"),
@@ -367,6 +376,7 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_wafv2_ip_set",
     "aws_wafv2_web_acl",
     "aws_service_discovery_private_dns_namespace",
+    "aws_ecs_service",  # state id is the service ARN; import takes cluster-name/service-name
     "random_password",
     "random_string",
     "tls_private_key",
