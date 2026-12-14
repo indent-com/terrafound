@@ -193,6 +193,17 @@ def secret_version(v: V, c: Ctx) -> str | None:
     return f"{sid}|{ver}" if sid and ver else None
 
 
+def glue_catalog_database(v: V, c: Ctx) -> str | None:
+    # catalog_id defaults to the account ID; the plan has it unknown when the config omits it.
+    catalog, name = v["catalog_id"] or c.account_id, v["name"]
+    return f"{catalog}:{name}" if catalog and name else None
+
+
+def glue_catalog_table(v: V, c: Ctx) -> str | None:
+    catalog, db, name = v["catalog_id"] or c.account_id, v["database_name"], v["name"]
+    return f"{catalog}:{db}:{name}" if catalog and db and name else None
+
+
 def budgets(v: V, c: Ctx) -> str | None:
     name = v["name"]
     acct = v["account_id"] or c.account_id
@@ -268,6 +279,12 @@ RULES: dict[str, Rule] = {
     "aws_eks_access_policy_association": fmt("{cluster_name}#{principal_arn}#{policy_arn}"),
     "aws_eks_fargate_profile": fmt("{cluster_name}:{fargate_profile_name}"),
     "aws_ecs_cluster": attr("name"),
+    "aws_ecs_cluster_capacity_providers": attr("cluster_name"),
+    "aws_ecs_capacity_provider": first(attr("arn"),
+                                       fmt("arn:{partition}:ecs:{region}:{account_id}:capacity-provider/{name}")),
+    "aws_ecs_account_setting_default": attr("name"),
+    "aws_autoscaling_group": attr("name"),
+    "aws_ec2_instance_state": attr("instance_id"),
     "aws_lambda_function": attr("function_name"),
     "aws_lambda_permission": lambda_permission,
     "aws_lambda_alias": fmt("{function_name}/{name}"),
@@ -278,6 +295,11 @@ RULES: dict[str, Rule] = {
     "aws_route_table_association": rta_id,
     "aws_security_group_rule": sg_rule,
     "aws_main_route_table_association": None,  # type: ignore[dict-item]
+    "aws_route53_vpc_association_authorization": fmt("{zone_id}:{vpc_id}"),
+    "aws_lb_listener_certificate": fmt("{listener_arn}_{certificate_arn}"),
+    # RAM
+    "aws_ram_principal_association": fmt("{resource_share_arn},{principal}"),
+    "aws_ram_resource_association": fmt("{resource_share_arn},{resource_arn}"),
     # Databases / caches
     "aws_db_subnet_group": attr("name"),
     "aws_db_parameter_group": attr("name"),
@@ -292,6 +314,14 @@ RULES: dict[str, Rule] = {
     "aws_elasticache_cluster": attr("cluster_id"),
     "aws_elasticache_serverless_cache": attr("name"),
     "aws_dynamodb_table": attr("name"),
+    "aws_athena_workgroup": attr("name"),
+    "aws_athena_database": attr("name"),
+    "aws_glue_catalog_database": glue_catalog_database,
+    "aws_glue_catalog_table": glue_catalog_table,
+    # SES
+    "aws_ses_domain_dkim": attr("domain"),
+    "aws_sesv2_email_identity": attr("email_identity"),
+    "aws_sesv2_email_identity_mail_from_attributes": attr("email_identity"),
     # CloudFront
     "aws_cloudfront_function": attr("name"),
     # Misc
