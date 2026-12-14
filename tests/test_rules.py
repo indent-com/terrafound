@@ -45,6 +45,8 @@ CTX = Ctx(account_id="111122223333", partition="aws", region="us-east-1")
         ("aws_eks_node_group", {"cluster_name": "c", "node_group_name": "ng"}, "c:ng"),
         ("aws_sqs_queue", {"url": "https://sqs.us-east-1.amazonaws.com/1/q"}, "https://sqs.us-east-1.amazonaws.com/1/q"),
         ("aws_iam_account_password_policy", {}, "iam-account-password-policy"),
+        ("tailscale_service", {"name": "svc:db", "ports": ["tcp:5432"]}, "svc:db"),
+        ("tailscale_logstream_configuration", {"log_type": "network", "destination_type": "s3"}, "network"),
     ],
 )
 def test_rule(type_, values, want):
@@ -97,3 +99,14 @@ def test_secret_ids_are_redacted():
     assert shown_id("aws_vpc", "vpc-1") == "vpc-1"
     r = Resolution("random_password.a", "random_password", "resolved", "hunter2", "ids:x")
     assert "hunter2" not in str(r.to_json())
+
+
+def test_tailscale_external_id_is_unrecoverable():
+    from terrafound.addr import parse
+    from terrafound.plan import Pending, PlanIndex
+    from terrafound.resolve import UNRECOVERABLE_S, resolve
+
+    p = Pending("tailscale_aws_external_id.logs", parse("tailscale_aws_external_id.logs"), "tailscale_aws_external_id",
+                "registry.terraform.io/tailscale/tailscale", {}, {}, None, None)
+    r = resolve([p], PlanIndex(raw={}), {}, ("111122223333", "aws"))[0]
+    assert r.status == UNRECOVERABLE_S
