@@ -309,3 +309,51 @@ def test_eip_evidence_stays_within_the_module_instance_and_instance_key():
     got = l_eip(tagged, V(p0.after), "us-east-1", p0, index("module.vpc.aws_nat_gateway.this",
                                                              ["aws_eip.nat[0].id", "aws_eip.nat[0]", "aws_eip.nat"]))
     assert got.candidates == ["eipalloc-a"] and not got.weak
+
+
+class FakeVpcEndpoints:
+    def __init__(self, endpoints):
+        self.endpoints, self.filters = endpoints, None
+
+    def paginate(self, service, region, op, key, Filters):
+        self.filters = Filters
+        want = {f["Name"]: f["Values"] for f in Filters}
+        types = want.get("vpc-endpoint-type")
+        return [e for e in self.endpoints if not types or e["VpcEndpointType"] in types]
+
+
+S3_GATEWAYS = [
+    {"VpcEndpointId": "vpce-1", "VpcEndpointType": "Gateway", "RouteTableIds": [],
+     "Tags": [{"Key": "Name", "Value": "old"}]},
+    {"VpcEndpointId": "vpce-2", "VpcEndpointType": "Gateway", "RouteTableIds": ["rtb-1", "rtb-2"],
+     "Tags": [{"Key": "Name", "Value": "s3"}]},
+    {"VpcEndpointId": "vpce-3", "VpcEndpointType": "Interface", "RouteTableIds": [], "Tags": []},
+]
+S3_GATEWAY_AFTER = {"vpc_id": "vpc-1", "service_name": "com.amazonaws.us-east-1.s3", "vpc_endpoint_type": "Gateway"}
+
+
+def test_vpc_endpoint_filters_on_type_and_narrows_on_route_tables():
+    from terrafound.aws import l_vpce
+
+    ec2 = FakeVpcEndpoints(S3_GATEWAYS)
+    v = V({**S3_GATEWAY_AFTER, "route_table_ids": ["rtb-2", "rtb-1"]})
+    got = l_vpce(ec2, v, "us-east-1", None, None)
+    assert {"Name": "vpc-endpoint-type", "Values": ["Gateway"]} in ec2.filters
+    assert isinstance(got, Lookup) and got.candidates == ["vpce-2"] and not got.weak
+    assert got.evidence == "VPC ID, service name and route tables"
+
+
+def test_vpc_endpoint_narrows_on_tags():
+    from terrafound.aws import l_vpce
+
+    v = V({**S3_GATEWAY_AFTER, "tags_all": {"Name": "s3"}})
+    got = l_vpce(FakeVpcEndpoints(S3_GATEWAYS), v, "us-east-1", None, None)
+    assert got.candidates == ["vpce-2"] and got.evidence == "VPC ID, service name and tags"
+
+
+def test_vpc_endpoint_stays_ambiguous_without_evidence():
+    from terrafound.aws import l_vpce
+
+    # Route tables unknown (not imported yet), and tags that match neither.
+    v = V({**S3_GATEWAY_AFTER, "route_table_ids": None, "tags": {"Name": "other"}}, {"route_table_ids": True})
+    assert sorted(l_vpce(FakeVpcEndpoints(S3_GATEWAYS), v, "us-east-1", None, None)) == ["vpce-1", "vpce-2"]
