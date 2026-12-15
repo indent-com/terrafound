@@ -95,6 +95,48 @@ def same_object(have: object, want: object) -> bool:
     return False
 
 
+# Listener rules whose forward action the provider can hold as `target_group_arn` or as a `forward`
+# block. Import writes both (flattenForwardActionBoth). A refresh keeps the form state has, and with a
+# non-empty `forward` in state it writes only `forward`, so a config that sets `target_group_arn` plans
+# `target_group_arn: "" -> <arn>` on every run. An empty `forward` in state makes refresh write
+# `target_group_arn` instead.
+FORWARD_FORM = {"aws_lb_listener_rule", "aws_alb_listener_rule"}
+
+
+def _unknown_in(u: object) -> bool:
+    return u is True or (isinstance(u, dict) and any(map(_unknown_in, u.values()))) or (
+        isinstance(u, list) and any(map(_unknown_in, u)))
+
+
+def _forward_as_target_group_arn(attrs: dict, p: Pending) -> int:
+    """Empty `forward` in state for each action the config writes as `target_group_arn` alone, when the
+    live forward is what that config creates: that one target group, at the default weight, with
+    stickiness off. Returns how many actions changed."""
+    have, want = attrs.get("action"), p.after.get("action")
+    unknown = p.after_unknown.get("action")
+    if not isinstance(have, list) or not isinstance(want, list) or len(have) != len(want) or unknown is True:
+        return 0
+    n = 0
+    for i, (h, w) in enumerate(zip(have, want)):
+        u = unknown[i] if isinstance(unknown, list) and i < len(unknown) and isinstance(unknown[i], dict) else {}
+        if not isinstance(h, dict) or not isinstance(w, dict) or w.get("type") != "forward" or h.get("type") != "forward":
+            continue
+        arn = w.get("target_group_arn")
+        if not isinstance(arn, str) or not arn or w.get("forward") or _unknown_in(u):
+            continue
+        fwd = h.get("forward")
+        if not isinstance(fwd, list) or len(fwd) != 1 or not isinstance(fwd[0], dict) or h.get("target_group_arn") != arn:
+            continue
+        tgs, sticky = fwd[0].get("target_group") or [], fwd[0].get("stickiness") or []
+        if len(tgs) != 1 or tgs[0].get("arn") != arn or tgs[0].get("weight") not in (1, None):
+            continue
+        if any(isinstance(x, dict) and x.get("enabled") for x in sticky):
+            continue
+        h["forward"] = []
+        n += 1
+    return n
+
+
 def respell(tf: Terraform, pendings: dict[str, Pending], addresses: set[str]) -> int:
     """Write SAME_OBJECT arguments in the config's form, in `attributes` and in `identity`. The provider
     recomputes identity from the attributes on refresh, so changing only one fails the next plan with
@@ -106,10 +148,16 @@ def respell(tf: Terraform, pendings: dict[str, Pending], addresses: set[str]) ->
     changed = 0
     for a in addresses:
         p = pendings.get(a)
-        if not p or a not in insts or p.type not in SAME_OBJECT:
+        if not p or a not in insts or (p.type not in SAME_OBJECT and p.type not in FORWARD_FORM):
             continue
         inst = insts[a][1]
         attrs = inst.setdefault("attributes", {})
+        if p.type in FORWARD_FORM:
+            n = _forward_as_target_group_arn(attrs, p)
+            if n:
+                tf.state_edits.setdefault(a, set()).add("action.forward")
+                changed += n
+            continue
         ident = inst.get("identity")
         for k in SAME_OBJECT[p.type]:
             want = p.after.get(k)

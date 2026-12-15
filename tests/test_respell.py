@@ -70,3 +70,51 @@ def test_resume_respells_a_replace_but_sets_no_state_only_argument():
     assert _patch_from_plan(tf, plan) == 1
     attrs = tf.written["resources"][0]["instances"][0]["attributes"]
     assert attrs["cluster"] == "main" and attrs["wait_for_steady_state"] is False
+
+
+TG = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/http-20210705232622897600000006/abc"
+RULE = "aws_lb_listener_rule.blue"
+
+
+def imported_rule(tg=TG, weight=1, enabled=False, target_group_arn=TG) -> FakeTf:
+    # What provider 5.100 writes on import for a single-target forward action.
+    action = {"type": "forward", "order": 1, "target_group_arn": target_group_arn, "redirect": [],
+              "forward": [{"target_group": [{"arn": tg, "weight": weight}],
+                           "stickiness": [{"enabled": enabled, "duration": 0}]}]}
+    return FakeTf([{"mode": "managed", "type": "aws_lb_listener_rule", "name": "blue",
+                    "instances": [{"attributes": {"arn": "arn:rule/blue", "action": [action]}}]}])
+
+
+def rule_pending(action: dict, unknown: dict | None = None) -> Pending:
+    return Pending(RULE, P(RULE), "aws_lb_listener_rule", "registry.terraform.io/hashicorp/aws",
+                   {"action": [action]}, {"action": [unknown or {}]}, None, None)
+
+
+def test_single_target_forward_is_written_as_target_group_arn():
+    tf = imported_rule()
+    p = rule_pending({"type": "forward", "target_group_arn": TG, "forward": []})
+    assert respell(tf, {p.address: p}, {p.address}) == 1
+    action = tf.written["resources"][0]["instances"][0]["attributes"]["action"][0]
+    assert action["forward"] == [] and action["target_group_arn"] == TG
+    assert tf.state_edits == {RULE: {"action.forward"}}
+
+
+def test_forward_is_kept_when_the_config_or_live_rule_needs_it():
+    action = {"type": "forward", "target_group_arn": TG, "forward": []}
+    cases = [
+        (imported_rule(), {"type": "forward", "target_group_arn": None, "forward": [
+            {"target_group": [{"arn": TG, "weight": 1}], "stickiness": []}]}),  # the config uses forward
+        (imported_rule(enabled=True), action),  # target_group_arn can't express stickiness
+        (imported_rule(weight=0), action),
+        (imported_rule(tg="arn:other", target_group_arn="arn:other"), action),  # a real change
+    ]
+    for tf, want in cases:
+        p = rule_pending(want)
+        assert respell(tf, {p.address: p}, {p.address}) == 0
+        assert tf.written is None
+
+
+def test_unknown_target_group_is_left_alone():
+    tf = imported_rule()
+    p = rule_pending({"type": "forward", "target_group_arn": None, "forward": []}, {"target_group_arn": True})
+    assert respell(tf, {p.address: p}, {p.address}) == 0
