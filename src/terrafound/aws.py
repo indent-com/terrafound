@@ -19,10 +19,11 @@ if TYPE_CHECKING:
 
 try:
     import boto3
-    from botocore.exceptions import BotoCoreError, ClientError
+    import botocore
+    from botocore.exceptions import BotoCoreError, ClientError, UnknownServiceError
 except ImportError:  # pragma: no cover
-    boto3 = None  # type: ignore[assignment]
-    BotoCoreError = ClientError = Exception  # type: ignore[assignment,misc]
+    boto3 = botocore = None  # type: ignore[assignment]
+    BotoCoreError = ClientError = UnknownServiceError = Exception  # type: ignore[assignment,misc]
 
 
 @dataclass
@@ -34,6 +35,14 @@ class Lookup:
     error: str = ""
     weak: bool = False
     evidence: str = ""
+
+
+class OldBotocore(Exception):
+    """The installed botocore predates an API that a lookup needs."""
+
+    def __init__(self, service: str, op: str):
+        ver = getattr(botocore, "__version__", "?")
+        super().__init__(f"the installed botocore ({ver}) has no {service} {op}; upgrade boto3 and botocore")
 
 
 class Aws:
@@ -61,17 +70,51 @@ class Aws:
             self._partition = ident["Arn"].split(":")[1]
         return self._account, self._partition
 
+    def api(self, service: str, region: str | None, op: str):
+        """The client for `service`, or OldBotocore if the installed botocore doesn't have `op`."""
+        try:
+            c = self.client(service, region)
+        except UnknownServiceError:
+            raise OldBotocore(service, op) from None
+        if not hasattr(c, op):
+            raise OldBotocore(service, op)
+        return c
+
     def paginate(self, service: str, region: str | None, op: str, key: str, **kw) -> list:
         ck = (service, region, op, key, tuple(sorted((k, str(v)) for k, v in kw.items())))
         if ck in self._cache:
             return self._cache[ck]  # type: ignore[return-value]
-        c = self.client(service, region)
+        c = self.api(service, region, op)
         out: list = []
         if c.can_paginate(op):
             for page in c.get_paginator(op).paginate(**kw):
                 out += page.get(key, [])
         else:
             out = getattr(c, op)(**kw).get(key, [])
+        self._cache[ck] = out
+        return out
+
+    def pages(self, service: str, region: str | None, op: str, key: str, marker: str, wrapper: str = "", **kw) -> list:
+        """Like paginate, for operations botocore can't paginate. These page with a marker: `marker` names
+        the request parameter, the response returns NextMarker, inside `wrapper` if there is one."""
+        ck = ("pages", service, region, op, key, tuple(sorted((k, str(v)) for k, v in kw.items())))
+        if ck in self._cache:
+            return self._cache[ck]  # type: ignore[return-value]
+        c = self.api(service, region, op)
+        out: list = []
+        args = dict(kw)
+        seen: set[str] = set()
+        while True:
+            resp = getattr(c, op)(**args)
+            body = (resp.get(wrapper) or {}) if wrapper else resp
+            items = body.get(key) or []
+            out += items
+            nxt = body.get("NextMarker")
+            # Also stop on an empty page or a repeated marker, so a marker that never runs out can't loop.
+            if not nxt or not items or nxt in seen:
+                break
+            seen.add(nxt)
+            args[marker] = nxt
         self._cache[ck] = out
         return out
 
@@ -93,6 +136,8 @@ class Aws:
         except (ClientError, BotoCoreError) as e:
             log.debug(f"lookup {p.address}: {e}")
             return Lookup(error=f"aws lookup failed: {describe_error(e)}")
+        except OldBotocore as e:
+            return Lookup(error=f"aws lookup failed: {e}")
         return Lookup()
 
     def by_tags(self, type_: str, v: V, region: str) -> list[str]:
@@ -172,6 +217,10 @@ MATCHED_ON = {
     "aws_alb_target_group": "name",
     "aws_lb_listener": "load balancer ARN and port",
     "aws_rds_cluster_instance": "cluster membership",
+    "aws_wafv2_ip_set": "name and scope",
+    "aws_wafv2_web_acl": "name and scope",
+    "aws_vpclattice_resource_configuration": "name",
+    "aws_service_discovery_private_dns_namespace": "namespace name and its hosted zone's VPC association",
 }
 
 
@@ -188,7 +237,7 @@ def _matched_on(type_: str, v: V) -> str:
 
 def _weak_reason(type_: str, v: V) -> str:
     unknown_tags = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
-    if type_ in ("aws_instance", "aws_eip"):
+    if type_ == "aws_instance":
         return "tags only: " + _tags_txt(v) + (" (some tag values unknown)" if unknown_tags else "")
     if type_ == "aws_vpc" and not v["cidr_block"]:
         return "tags only: " + _tags_txt(v)
@@ -296,11 +345,51 @@ def l_nat(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [x["NatGatewayId"] for x in a.paginate("ec2", region, "describe_nat_gateways", "NatGateways", Filter=f)]
 
 
-def l_eip(a: Aws, v: V, region: str, p, idx) -> list[str]:
+def l_eip(a: Aws, v: V, region: str, p, idx) -> "Lookup | list[str]":
+    """By tags, which is weak on its own. An already-imported NAT gateway or EIP association whose
+    `allocation_id` refers to this EIP in the configuration is evidence: a tag match it uses is
+    accepted, and so is its allocation for an EIP without tags or instance keys."""
+    used = _allocations_in_use(p, idx)
     f = _tag_filters(v)
-    if not f:
-        return []
-    return [x["AllocationId"] for x in a.client("ec2", region).describe_addresses(Filters=f).get("Addresses", [])]
+    cands = sorted({x["AllocationId"] for x in a.client("ec2", region).describe_addresses(Filters=f).get("Addresses", [])}) if f else []
+    hit = [c for c in cands if c in used]
+    if len(hit) == 1:
+        return Lookup(hit, evidence=f"tags {_tags_txt(v)}, and in use by `{used[hit[0]]}`")
+    if cands:
+        return Lookup(cands, weak=True, evidence="tags only: " + _tags_txt(v))
+    if p.addr.key is None and len(used) == 1:
+        alloc, user = next(iter(used.items()))
+        return Lookup([alloc], evidence=f"the allocation `{user}` uses")
+    return []
+
+
+def _allocations_in_use(p: "Pending", idx: "PlanIndex") -> dict[str, str]:
+    """allocation ID -> address, for imported NAT gateways and EIP associations in the same module
+    instance whose configured `allocation_id` refers to this EIP. For an EIP with an instance key,
+    only references to that exact instance count (`aws_eip.nat[0]`, not `aws_eip.nat[count.index]`)."""
+    from .plan import _absolute, _collect_refs, _normalize
+
+    out: dict[str, str] = {}
+    for address, rc in sorted(idx.changes.items()):
+        if rc.get("type") not in ("aws_nat_gateway", "aws_eip_association"):
+            continue
+        before = (rc.get("change") or {}).get("before")
+        pa = A.try_parse(address)
+        if not isinstance(before, dict) or not isinstance(before.get("allocation_id"), str) or pa is None:
+            continue
+        if pa.modules != p.addr.modules:
+            continue
+        cfg = idx.config_resources.get(pa.config_key) or {}
+        refs: set[str] = set()
+        _collect_refs(((cfg.get("expressions") or {}).get("allocation_id")) or {}, refs)
+        prefix = "".join(f"module.{m.name}." for m in pa.modules)
+        keys = {_absolute(prefix, r) for r in idx.through_locals(prefix, refs) if _normalize(r)}
+        if p.addr.config_key not in keys:
+            continue
+        if p.addr.key is not None and str(A.Address((), "managed", p.type, p.addr.name, p.addr.key)) not in refs:
+            continue
+        out[before["allocation_id"]] = address
+    return out
 
 
 def l_eip_assoc(a: Aws, v: V, region: str, p, idx) -> list[str]:
@@ -595,6 +684,122 @@ def l_rds_instance(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [m for m in members if not prefix or m.startswith(prefix)]
 
 
+def _mine(a: Aws, owner: str | None) -> bool:
+    """False for objects that another account shares with this one. A missing owner counts as ours."""
+    return not owner or owner == a.identity()[0]
+
+
+def _arn_account(arn: str | None) -> str | None:
+    parts = (arn or "").split(":")
+    return parts[4] if len(parts) > 5 else None
+
+
+def _block(v: V, name: str) -> V:
+    """The first element of a nested block, with its unknown flags."""
+    if v.unknown.get(name) is True:
+        return V({})
+    vals, unk = v.values.get(name), v.unknown.get(name)
+    first = vals[0] if isinstance(vals, list) and vals and isinstance(vals[0], dict) else {}
+    u = unk[0] if isinstance(unk, list) and unk and isinstance(unk[0], dict) else {}
+    return V(first, u)
+
+
+def l_cf_vpc_origin(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    cfg = _block(v, "vpc_origin_endpoint_config")
+    name = cfg["name"]
+    if not name:
+        return []
+    items = a.pages("cloudfront", "us-east-1", "list_vpc_origins", "Items", "Marker", wrapper="VpcOriginList")
+    hits = [x for x in items if x.get("Name") == name and _mine(a, x.get("AccountId"))]
+    # CloudFront doesn't document VPC origin names as unique, so the name alone is weak; the
+    # endpoint it fronts (the ALB, NLB or instance ARN) is known once that resource is imported.
+    arn = cfg["arn"]
+    if arn:
+        return Lookup(sorted(x["Id"] for x in hits if x.get("OriginEndpointArn") == arn),
+                      evidence="name and origin endpoint ARN")
+    return Lookup(sorted(x["Id"] for x in hits), weak=True, evidence="name only (origin endpoint ARN not known yet)")
+
+
+def _waf_named(op: str, key: str):
+    # WAF rejects a second IP set or web ACL with the same name in one scope and Region
+    # (WAFDuplicateItemException), so name and scope identify one object.
+    def fn(a: Aws, v: V, region: str, p, idx) -> list[str]:
+        name, scope = v["name"], v["scope"]
+        if not name or not scope:
+            return []
+        reg = "us-east-1" if scope == "CLOUDFRONT" else region
+        items = a.pages("wafv2", reg, op, key, "NextMarker", Scope=scope, Limit=100)
+        return [f"{x['Id']}/{name}/{scope}" for x in items if x.get("Name") == name]
+
+    return fn
+
+
+def l_ram_share(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    name = v["name"]
+    if not name:
+        return []
+    shares = a.paginate("ram", region, "get_resource_shares", "resourceShares",
+                        resourceOwner="SELF", name=name, resourceShareStatus="ACTIVE")
+    hits = [s for s in shares if s.get("name") == name]
+    if not hits:
+        return []
+    # RAM doesn't keep share names unique (CreateResourceShare has no already-exists error). The
+    # resource's own tags are the extra evidence; default tags are on every resource, so they aren't.
+    want = {k: val for k, val in (v["tags"] or {}).items() if isinstance(val, str)}
+    if want:
+        tags = {s["resourceShareArn"]: {t.get("key"): t.get("value") for t in s.get("tags") or []} for s in hits}
+        tagged = [s for s in hits if want.items() <= tags[s["resourceShareArn"]].items()]
+        if tagged:
+            txt = ", ".join(f"{k}={val}" for k, val in sorted(want.items()))
+            return Lookup(sorted(s["resourceShareArn"] for s in tagged), evidence=f"share name and tags {txt}")
+    return Lookup(sorted(s["resourceShareArn"] for s in hits), weak=True,
+                  evidence="share name only (RAM share names aren't unique)")
+
+
+def l_lattice_rcfg(a: Aws, v: V, region: str, p, idx) -> list[str]:
+    # Resource configuration names are unique within the account (CreateResourceConfiguration).
+    name = v["name"]
+    if not name:
+        return []
+    items = a.paginate("vpc-lattice", region, "list_resource_configurations", "items")
+    return [x["id"] for x in items if x.get("name") == name and _mine(a, _arn_account(x.get("arn")))]
+
+
+def l_lattice_rgw(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    # Resource gateway names are unique within the account (VPC Lattice User Guide).
+    name = v["name"]
+    if not name:
+        return []
+    items = a.paginate("vpc-lattice", region, "list_resource_gateways", "items")
+    hits = [x for x in items if x.get("name") == name and _mine(a, _arn_account(x.get("arn")))]
+    vpc = v["vpc_id"]
+    if vpc:
+        hits = [x for x in hits if x.get("vpcIdentifier") == vpc]
+    return Lookup(sorted(x["id"] for x in hits), evidence="name and VPC ID" if vpc else "name")
+
+
+def l_private_dns_ns(a: Aws, v: V, region: str, p, idx) -> list[str]:
+    name, vpc = v["name"], v["vpc"]
+    if not name or not vpc:
+        return []
+    want = name.rstrip(".").lower()
+    nss = a.paginate("servicediscovery", region, "list_namespaces", "Namespaces",
+                     Filters=[{"Name": "TYPE", "Values": ["DNS_PRIVATE"], "Condition": "EQ"}])
+    out = []
+    for n in nss:
+        if (n.get("Name") or "").rstrip(".").lower() != want or not _mine(a, n.get("ResourceOwner")):
+            continue
+        # Cloud Map doesn't document namespace names as unique, but Route 53 won't associate one VPC
+        # with two private zones of the same name, so the namespace whose zone has this VPC is the one.
+        zone = ((n.get("Properties") or {}).get("DnsProperties") or {}).get("HostedZoneId")
+        if not zone:
+            continue
+        vpcs = a.api("route53", "us-east-1", "get_hosted_zone").get_hosted_zone(Id=zone).get("VPCs") or []
+        if any(x.get("VPCId") == vpc for x in vpcs):
+            out.append(f"{n['Id']}:{vpc}")
+    return out
+
+
 # A name generated from `bucket_prefix` or `name_prefix` is the prefix and 26 lowercase hex digits. The AWS
 # provider draws them at random from a hex alphabet in v6; older versions used terraform-plugin-sdk's
 # id.PrefixedUniqueId (a timestamp and a hex counter), which fits the same pattern.
@@ -742,6 +947,13 @@ LOOKUPS: dict[str, Callable] = {
     "aws_alb_target_group": l_tg,
     "aws_lb_listener": l_listener,
     "aws_rds_cluster_instance": l_rds_instance,
+    "aws_cloudfront_vpc_origin": l_cf_vpc_origin,
+    "aws_wafv2_ip_set": _waf_named("list_ip_sets", "IPSets"),
+    "aws_wafv2_web_acl": _waf_named("list_web_acls", "WebACLs"),
+    "aws_ram_resource_share": l_ram_share,
+    "aws_vpclattice_resource_configuration": l_lattice_rcfg,
+    "aws_vpclattice_resource_gateway": l_lattice_rgw,
+    "aws_service_discovery_private_dns_namespace": l_private_dns_ns,
     "aws_s3_bucket": l_s3_bucket_prefix,
     "aws_iam_policy": l_iam_policy_prefix,
 }

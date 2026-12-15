@@ -39,6 +39,7 @@ class Probe:
     sentinel: str  # import id
     forms: dict[str, str] = field(default_factory=dict)  # form name -> string that appears in consumers
     found: dict[str, set[str]] = field(default_factory=dict)  # import id -> consumer addresses
+    unaligned: set[str] = field(default_factory=set)  # list/set positions that couldn't be matched
 
 
 def _sentinel(p: Pending, i: int) -> Probe | None:
@@ -50,10 +51,11 @@ def _sentinel(p: Pending, i: int) -> Probe | None:
         s = (tag + "Zq" * n)[:n]
         return Probe(p, s, {"raw": s})
     if p.type == "random_id":
+        # The tag plus a two-byte probe number: unique for every probe at any byte_length >= 6.
         n = int(p.after.get("byte_length") or 0)
-        if n < 6:
+        if n < len(SENTINEL_TAG) + 2 or i >= 1 << 16:
             return None
-        raw = (tag.encode() + bytes(range(97, 97 + 26)) * 4)[:n]
+        raw = (SENTINEL_TAG + i.to_bytes(2, "big") + bytes(range(97, 97 + 26)) * 4)[:n]
         b64u = base64.urlsafe_b64encode(raw).decode().rstrip("=")
         return Probe(p, b64u, {
             "b64_url": b64u,
@@ -142,11 +144,79 @@ def _at(x: object, path: tuple) -> object:
     return x
 
 
-def scan(plan: dict, needles: dict) -> dict:
+_UNALIGNED = object()
+
+
+def _fits(live: object, leaf: str, needles: list[str]) -> bool:
+    """Whether `live` can be the real value behind `leaf`: same text around the probe."""
+    s = next((n for n in needles if n in leaf), None)
+    if s is None or not isinstance(live, str):
+        return False
+    pre, _, suf = leaf.partition(s)
+    return s not in suf and live.startswith(pre) and live.endswith(suf) and len(live) >= len(pre) + len(suf)
+
+
+def _pair_elements(before: list, after: list, needles: list[str]) -> dict[int, int]:
+    """Pair changed elements of `after` that contain probes with elements of `before`. Lists and
+    sets look the same in plan JSON, and a set can reorder when a value changes, so position isn't
+    trusted. A candidate must have changed (it isn't in `after`) and have the same text around
+    every probe. Agreement on the other values narrows it further; when nothing agrees (a sibling
+    value is drifting), the looser match is used only if the list gains or loses no elements, so a
+    new element can't take an existing one's value. A pair is accepted only when it is the
+    element's single candidate and no other element has that same single candidate; accepted pairs
+    drop out of the other candidate lists until nothing changes."""
+    changed = [j for j, b in enumerate(before) if b not in after]
+    added = [k for k, a in enumerate(after) if a not in before]
+    cands: dict[int, list[int]] = {}
+    for k, elem in enumerate(after):
+        leaves = list(_leaves(elem))
+        probed = [(p, v) for p, v in leaves if isinstance(v, str) and any(n in v for n in needles)]
+        if not probed:
+            continue
+        fixed = [(p, v) for p, v in leaves if (p, v) not in probed]
+        c = [j for j in changed if all(_fits(_at(before[j], p), v, needles) for p, v in probed)]
+        agree = [j for j in c if all(_at(before[j], p) == v for p, v in fixed)]
+        cands[k] = agree or (c if len(changed) == len(added) else [])
+    pairs: dict[int, int] = {}
+    while True:
+        claims: dict[int, int] = {}
+        for k, c in cands.items():
+            if k not in pairs and len(c) == 1:
+                claims[c[0]] = claims.get(c[0], 0) + 1
+        new = {k: c[0] for k, c in cands.items() if k not in pairs and len(c) == 1 and claims[c[0]] == 1}
+        if not new:
+            return pairs
+        pairs.update(new)
+        taken = set(pairs.values())
+        cands = {k: (c if k in pairs else [j for j in c if j not in taken]) for k, c in cands.items()}
+
+
+def _live_at(before: object, after: object, path: tuple, needles: list[str], cache: dict) -> object:
+    for k in path:
+        if isinstance(after, list):
+            if not isinstance(before, list) or not isinstance(k, int):
+                return None
+            key = (id(before), id(after))
+            if key not in cache:
+                cache[key] = _pair_elements(before, after, needles)
+            j = cache[key].get(k)
+            if j is None:
+                return _UNALIGNED
+            before, after = before[j], after[k]
+        else:
+            before = before.get(k) if isinstance(before, dict) else None
+            after = after.get(k) if isinstance(after, dict) else None
+    return before
+
+
+def scan(plan: dict, needles: dict, unaligned: dict | None = None) -> dict:
     """For each needle (key -> sentinel string), find resources already in state whose planned
     value contains the sentinel, and read the live value at the same position.
-    Returns key -> {value: {where, ...}}."""
+    Returns key -> {value: {where, ...}}. Places inside lists or sets where the matching live
+    element can't be told apart are added to `unaligned` (key -> {where, ...}) instead."""
     out: dict = {}
+    all_needles = list(needles.values())
+    cache: dict = {}
     for rc in plan.get("resource_changes", []):
         ch = rc.get("change") or {}
         before, after = ch.get("before"), ch.get("after")
@@ -158,14 +228,18 @@ def scan(plan: dict, needles: dict) -> dict:
             for key, s in needles.items():
                 if s not in leaf:
                     continue
-                live = _at(before, path)
+                live = _live_at(before, after, path, all_needles, cache)
+                where = f"{rc['address']}.{'.'.join(map(str, path))}"
+                if live is _UNALIGNED:
+                    if unaligned is not None:
+                        unaligned.setdefault(key, set()).add(where)
+                    continue
                 if not isinstance(live, str):
                     continue
                 pre, _, suf = leaf.partition(s)
                 if s in suf or not live.startswith(pre) or not live.endswith(suf) or len(live) < len(pre) + len(suf):
                     continue
                 val = live[len(pre): len(live) - len(suf)]
-                where = f"{rc['address']}.{'.'.join(map(str, path))}"
                 out.setdefault(key, {}).setdefault(val, set()).add(where)
     return out
 
@@ -200,7 +274,8 @@ def recover(tf: Terraform, locals_: list[Pending], harvested_ids: dict[str, str]
             continue
         pr = _sentinel(p, i)
         if not pr:
-            out[p.address] = (None, "no sentinel form for this resource")
+            out[p.address] = (None, "too short to probe without ambiguity (or no probe form for this type); "
+                                    "pass its value with --ids")
             continue
         candidates.append(pr)
     # Sentinel values must never stay in state, even if the probe is interrupted.
@@ -222,12 +297,15 @@ def recover(tf: Terraform, locals_: list[Pending], harvested_ids: dict[str, str]
                 log.warn(f"probe plan failed: {e}")
                 plan = {}
             needles = {(i, form): s for i, pr in enumerate(probes) for form, s in pr.forms.items()}
-            for (i, form), hits in scan(plan, needles).items():
+            unaligned: dict = {}
+            for (i, form), hits in scan(plan, needles, unaligned).items():
                 pr = probes[i]
                 for val, where in hits.items():
                     rid = _to_import_id(pr, form, val)
                     if rid:
                         pr.found.setdefault(rid, set()).update(where)
+            for (i, _), where in unaligned.items():
+                probes[i].unaligned |= where
     finally:
         tf.remove_instances({pr.p.address for pr in candidates})
     final: dict[str, str] = {}
@@ -239,6 +317,10 @@ def recover(tf: Terraform, locals_: list[Pending], harvested_ids: dict[str, str]
             why[pr.p.address] = "recovered from " + ", ".join(sorted(where))
         elif len(pr.found) > 1:
             out[pr.p.address] = (None, f"consumers disagree on the value ({len(pr.found)} different values)")
+        elif pr.unaligned:
+            out[pr.p.address] = (None, "used inside a list or set where terrafound can't tell which live element "
+                                       f"matches ({', '.join(sorted(pr.unaligned)[:3])}); find the value there and "
+                                       "pass it with --ids")
         else:
             out[pr.p.address] = (None, "no readable consumer holds this value (write-only arguments such as RDS master_password can't be read back)")
     by_addr = {p.address: p for p in locals_}

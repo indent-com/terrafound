@@ -1,8 +1,9 @@
 """Problems terrafound can predict from the configuration before the first plan.
 
 Each finding names the file and line and suggests a fix; the agent applies it (usually with a
-temporary `*_override.tf`). `fatal` findings stop the run before `init`, because `init` or the
-plan would fail or hang on them; the rest are reported and make `rebuild` exit non-zero.
+temporary `*_override.tf`). `fatal` findings stop the run early (before `init`, or before the first
+plan for variables that need a value), because `init` or the plan would fail or hang on them; the
+rest are reported and make `rebuild` exit non-zero.
 """
 
 from __future__ import annotations
@@ -19,6 +20,9 @@ OWN_FILES = {"terrafound_override.tf", "terrafound_imports.tf", "terrafound_outp
 
 _BLOCK = re.compile(r'(?m)^[ \t]*(resource|data|provider|module|terraform)\b[ \t]*((?:"[^"]*"[ \t]*)*)\{')
 _LABELS = re.compile(r'"([^"]*)"')
+# A request to HCP: a URL or a bare hostname argument. Strings such as the OIDC condition key
+# "app.terraform.io:sub" in a policy document name the host without calling it.
+_HCP_REQUEST = re.compile(r'https?://app\.terraform\.io\b|"app\.terraform\.io/?"')
 
 
 @dataclass
@@ -71,20 +75,58 @@ def _module_dirs(root: Path) -> list[Path]:
     return seen
 
 
+def _is_override(f: Path) -> bool:
+    return f.name == "override.tf" or f.name.endswith("_override.tf")
+
+
+_VARIABLE = re.compile(r'(?m)^[ \t]*variable[ \t]+"([^"]+)"[ \t]*\{')
+
+
+def variable_decls(root: Path) -> dict[str, tuple[str | None, str, int]]:
+    """Root module variables: name -> (type expression or None, file, line). Like Terraform, override
+    files (`override.tf`, `*_override.tf`) apply after the others and only replace what they set."""
+    out: dict[str, tuple[str | None, str, int]] = {}
+    files = sorted(root.glob("*.tf"), key=lambda f: (_is_override(f), f.name))
+    for f in files:
+        text = strip_comments(f.read_text(errors="replace"))
+        for m in _VARIABLE.finditer(text):
+            body, _ = block_body(text, m.end() - 1)
+            t = re.search(r"(?m)^[ \t]*type[ \t]*=[ \t]*(.+?)[ \t]*$", body)
+            typ = re.sub(r"\s+", "", t.group(1)) if t else None
+            name = m.group(1)
+            if _is_override(f) and name in out:
+                prev = out[name]
+                out[name] = (typ or prev[0], prev[1], prev[2])
+            else:
+                out[name] = (typ, f.name, _line(text, m.start()))
+    return out
+
+
+def missing_variable(name: str, decl: tuple[str | None, str, int] | None, why: str) -> Blocked:
+    t, file, line = decl or (None, "?", 0)
+    return Blocked("missing_variable", file, line, f"`var.{name}`{f' (type `{t}`)' if t else ''} has no value, and {why}.",
+                   f"Pass it with `--var {name}=...` or `--var-file`; ask the user for the value the workspace used.",
+                   True)
+
+
 def check(root: Path, workspace: str | None = None) -> list[Blocked]:
     out: list[Blocked] = []
     root = root.resolve()
     for d in _module_dirs(root):
-        for f in sorted(d.glob("*.tf")):
-            if f.name in OWN_FILES:
-                continue
+        files = [f for f in sorted(d.glob("*.tf")) if f.name not in OWN_FILES]
+        overridden = set()
+        for f in filter(_is_override, files):
+            for m in _BLOCK.finditer(strip_comments(f.read_text(errors="replace"))):
+                if m.group(1) in ("data", "module", "provider"):
+                    overridden.add((m.group(1), *_LABELS.findall(m.group(2))))
+        for f in files:
             rel = str(f.relative_to(root)) if f.is_relative_to(root) else str(f)
             text = strip_comments(f.read_text(errors="replace"))
-            out += _check_file(rel, text, workspace)
+            out += _check_file(rel, text, workspace, set() if _is_override(f) else overridden)
     return out
 
 
-def _check_file(rel: str, text: str, workspace: str | None) -> list[Blocked]:
+def _check_file(rel: str, text: str, workspace: str | None, overridden: set = frozenset()) -> list[Blocked]:
     out: list[Blocked] = []
 
     def add(kind: str, pos: int, message: str, fatal: bool) -> None:
@@ -94,6 +136,8 @@ def _check_file(rel: str, text: str, workspace: str | None) -> list[Blocked]:
         kind, labels = m.group(1), _LABELS.findall(m.group(2))
         body, _ = block_body(text, m.end() - 1)
         name = ".".join(labels)
+        if (kind, *labels) in overridden:
+            continue
         if kind == "module":
             src = re.search(r'(?m)^[ \t]*source[ \t]*=[ \t]*"([^"]*)"', body)
             if src and src.group(1).startswith(HCP_HOST + "/"):
@@ -108,7 +152,7 @@ def _check_file(rel: str, text: str, workspace: str | None) -> list[Blocked]:
             add("tfe_usage", m.start(), f"`{'data.' if kind == 'data' else ''}{name}` uses the HCP Terraform API.", True)
         elif kind == "provider" and labels[:1] == ["tfe"]:
             add("tfe_usage", m.start(), 'provider "tfe" uses the HCP Terraform API.', True)
-        if kind in ("data", "provider") and HCP_HOST in body and not (
+        if kind in ("data", "provider") and _HCP_REQUEST.search(body) and not (
                 kind == "data" and labels[:1] == ["terraform_remote_state"]) and labels[:1] != ["tfe"]:
             add("hcp_call", m.start(), f"`{'data.' if kind == 'data' else 'provider '}{name}` calls {HCP_HOST}, which "
                 "is unreachable; the plan would hang and then fail.", True)

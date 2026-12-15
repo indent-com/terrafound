@@ -161,3 +161,45 @@ def test_replace_caused_by_an_unimported_dependency_says_so():
     d = by_kind(collect(p, {}, {}, {}), "replace")["module.network.aws_nat_gateway.nat[0]"]
     assert "`module.network.aws_eip.nat[0]`, not imported yet" in d.consequence
     assert "ignore_changes" not in " ".join(d.options)
+
+
+def test_safe_wording_says_what_was_and_wasnt_checked():
+    d = rotation(password_plan(ref("random_password.db.result", "random_password.db")),
+                 {"random_password.db": ("pw", "recovered from aws_ssm_parameter.db.value")}, {})
+    assert "recovered from aws_ssm_parameter.db.value" in d.consequence
+    assert "can't confirm they match" in d.consequence
+
+
+def test_outputs_are_compared_with_the_old_state():
+    from terrafound.decisions import outputs
+
+    final = {"output_changes": {
+        "same": {"after": "a", "after_unknown": False, "after_sensitive": False},
+        "moved": {"after": "new", "after_unknown": False, "after_sensitive": False},
+        "secret": {"after": "s2", "after_unknown": False, "after_sensitive": True},
+        "later": {"after": None, "after_unknown": True, "after_sensitive": False},
+        "blank": {"after": "", "after_unknown": False, "after_sensitive": False},
+    }}
+    old = {"same": {"value": "a", "sensitive": False}, "moved": {"value": "old", "sensitive": False},
+           "secret": {"value": "s1", "sensitive": True}, "gone": {"value": 1, "sensitive": False}}
+    rows, ds = outputs(final, old)
+    assert {r["name"]: r["status"] for r in rows} == {
+        "same": "known", "moved": "differs from old state", "secret": "differs from old state",
+        "later": "unknown until apply", "blank": "empty", "gone": "removed"}
+    by = {d.address: d for d in ds}
+    assert set(by) == {"output.moved", "output.secret", "output.gone"}
+    assert "`old`" in by["output.moved"].consequence
+    assert "s1" not in by["output.secret"].consequence and "s2" not in by["output.secret"].consequence
+
+
+def test_old_outputs_from_state_and_plan_json(tmp_path):
+    import json
+
+    from terrafound.harvest import old_outputs
+
+    (tmp_path / "a.tfstate").write_text(json.dumps({"version": 4, "resources": [], "outputs": {"x": {"value": 1}}}))
+    (tmp_path / "b.json").write_text(json.dumps({"prior_state": {"values": {"outputs": {
+        "y": {"value": "v", "sensitive": True}}}}}))
+    (tmp_path / "c.log").write_text("aws_vpc.main: Refreshing state... [id=vpc-1]\n")
+    assert old_outputs([tmp_path / "a.tfstate", tmp_path / "b.json", tmp_path / "c.log"]) == {
+        "x": {"value": 1, "sensitive": False}, "y": {"value": "v", "sensitive": True}}

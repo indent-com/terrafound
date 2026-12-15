@@ -120,3 +120,66 @@ def test_leftover_sentinels_are_dropped(tmp_path):
     tf.state_path.write_text(json.dumps(state))
     assert drop_leftover_sentinels(tf) == {"random_password.a"}
     assert tf.state_addresses() == {"random_password.b"}
+
+
+def test_short_random_id_probes_are_unique():
+    probes = [_sentinel(pending(f"random_id.k{i}", "random_id", {"byte_length": 6}), i) for i in range(300)]
+    forms = [pr.forms[f] for pr in probes for f in ("b64_url", "hex", "dec")]
+    assert len(set(forms)) == len(forms)
+    for pr in probes[:3]:
+        for form, s in pr.forms.items():
+            assert _to_import_id(pr, form, s) == pr.sentinel
+
+
+def test_random_id_below_six_bytes_has_no_probe():
+    assert _sentinel(pending("random_id.k", "random_id", {"byte_length": 5}), 0) is None
+def test_set_element_is_matched_by_its_other_values_not_its_position():
+    before = {"env": [{"name": "A", "value": "x"}, {"name": "KEY", "value": "live-key"}]}
+    after = {"env": [{"name": "KEY", "value": "SENT"}, {"name": "A", "value": "x"}]}
+    plan = {"resource_changes": [change("aws_ecs_task_definition.app", before, after)]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"live-key": {"aws_ecs_task_definition.app.env.0.value"}}}
+
+
+def test_single_changed_string_in_a_set_is_recovered():
+    plan = {"resource_changes": [change("aws_x.a", {"args": ["--a", "--pw=live"]}, {"args": ["--pw=SENT", "--a"]})]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"live": {"aws_x.a.args.0"}}}
+
+
+def test_two_changed_elements_that_cant_be_told_apart_are_reported():
+    plan = {"resource_changes": [change("aws_x.a", {"args": ["one", "two"]}, {"args": ["S1", "S2"]})]}
+    unaligned = {}
+    assert scan(plan, {"a": "S1", "b": "S2"}, unaligned) == {}
+    assert unaligned == {"a": {"aws_x.a.args.0"}, "b": {"aws_x.a.args.1"}}
+
+
+def test_several_probed_strings_pair_up_by_their_surrounding_text():
+    plan = {"resource_changes": [change("aws_cf.d", {"aliases": ["example.com", "www.example.com"]},
+                                        {"aliases": ["SENT", "www.SENT"]})]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"example.com": {"aws_cf.d.aliases.0", "aws_cf.d.aliases.1"}}}
+
+
+def test_drift_in_a_sibling_value_doesnt_block_pairing():
+    plan = {"resource_changes": [change("aws_x.a", {"c": [{"image": "v1", "env": "live"}]},
+                                        {"c": [{"image": "v2", "env": "SENT"}]})]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"live": {"aws_x.a.c.0.env"}}}
+
+
+def test_a_new_element_never_takes_an_existing_elements_value():
+    plan = {"resource_changes": [change("aws_x.a", {"r": [{"name": "A", "v": "1"}]},
+                                        {"r": [{"name": "A", "v": "S1"}, {"name": "B", "v": "S2"}]})]}
+    unaligned = {}
+    assert scan(plan, {"a": "S1", "b": "S2"}, unaligned) == {"a": {"1": {"aws_x.a.r.0.v"}}}
+    assert unaligned == {"b": {"aws_x.a.r.1.v"}}
+
+    plan = {"resource_changes": [change("aws_x.a", {"args": ["--a=1"]}, {"args": ["--a=S1", "--a=S2"]})]}
+    unaligned = {}
+    assert scan(plan, {"a": "S1", "b": "S2"}, unaligned) == {}
+    assert unaligned == {"a": {"aws_x.a.args.0"}, "b": {"aws_x.a.args.1"}}
+
+
+def test_drift_fallback_is_off_when_an_element_is_added():
+    plan = {"resource_changes": [change("aws_x.a", {"r": [{"name": "A", "v": "1"}]},
+                                        {"r": [{"name": "A2", "v": "x"}, {"name": "B", "v": "S2"}]})]}
+    unaligned = {}
+    assert scan(plan, {"b": "S2"}, unaligned) == {}
+    assert unaligned == {"b": {"aws_x.a.r.1.v"}}

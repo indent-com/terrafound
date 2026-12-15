@@ -40,13 +40,15 @@ def summarize(plan: dict) -> dict:
 def write(out_dir: Path, summary: dict, resolutions: dict[str, Resolution], local: dict, imported: dict[str, str],
           sources: dict[str, str], tf_bin: str, variables: dict | None = None,
           decisions: list[Decision] | None = None, state_edits: dict[str, set[str]] | None = None,
-          blocked: list | None = None, state_path: Path | None = None, notes: list[str] | None = None) -> Path:
+          blocked: list | None = None, state_path: Path | None = None, notes: list[str] | None = None,
+          outputs: list[dict] | None = None) -> Path:
     by_addr = resolutions
     decisions = decisions or []
     report = {
         "state": str(state_path or out_dir / "terraform.tfstate"),
         "blocked": [b.to_json() for b in blocked or []],
         "notes": notes or [],
+        "outputs": outputs or [],
         "decisions": [d.to_json() for d in decisions],
         "imported": len(imported),
         "imported_by_source": dict(Counter(sources.get(a, "?").split(":")[0] for a in imported)),
@@ -75,7 +77,7 @@ def write(out_dir: Path, summary: dict, resolutions: dict[str, Resolution], loca
     if blocked:
         lines += ["## Blocked", "",
                   "Fix these first, usually with a temporary `*_override.tf` in the root module that you remove "
-                  "afterwards." + (" terrafound stopped before `init` because of the items marked **stops the run**."
+                  "afterwards." + (" terrafound stopped early because of the items marked **stops the run**."
                                    if any(b.fatal for b in blocked) else ""), ""]
         for b in blocked:
             where = f"{b.file}:{b.line}" if b.line else b.file
@@ -106,7 +108,9 @@ def write(out_dir: Path, summary: dict, resolutions: dict[str, Resolution], loca
                 lines.append("")
     safe = [d for d in decisions if not d.open]
     if safe:
-        lines += ["## Checked and safe", ""]
+        lines += ["## Checked", "",
+                  "These updates send values terrafound recovered, so applying should leave the live credential as it "
+                  "is. Each line says where the value came from and what couldn't be checked.", ""]
         lines += [f"- `{d.address}`: {d.consequence}" for d in safe]
         lines.append("")
     if fp["replace"] or fp["delete"]:
@@ -152,10 +156,18 @@ def write(out_dir: Path, summary: dict, resolutions: dict[str, Resolution], loca
         lines.append("")
     if state_edits:
         lines += ["## Set in state by terrafound", "",
-                  "`import` can't read these arguments back, so terrafound set them in state to the configured value. "
-                  "They exist only in state (or, for `tags`, the live `tags_all` already matched), so nothing in the "
-                  "cloud changes.", ""]
+                  "`import` can't read these arguments back, or reads them in another form, so terrafound set them in "
+                  "state to the configured value. They exist only in state, name the same object in another form (an "
+                  "ARN for a name), or, for `tags`, the live `tags_all` already matched, so nothing in the cloud "
+                  "changes.", ""]
         lines += [f"- `{a}`: {', '.join(f'`{k}`' for k in sorted(v))}" for a, v in sorted(state_edits.items())]
+        lines.append("")
+    if outputs:
+        lines += ["## Outputs", "",
+                  "The rebuilt state holds no output values until the first apply, so workspaces that read this state "
+                  "through `terraform_remote_state` see none until then. After cut-over, "
+                  f"`{tf_bin} apply -refresh-only` writes them without changing infrastructure.", ""]
+        lines += [f"- `{o['name']}`: {o['status']}{' (sensitive)' if o.get('sensitive') else ''}" for o in outputs]
         lines.append("")
     if notes:
         lines += ["## Notes", ""] + [f"- {n}" for n in notes] + [""]

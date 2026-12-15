@@ -58,7 +58,10 @@ ambiguous matches, and judging whether the final plan is safe.
    - `unrecoverable_local`, `unrecovered_value`: applying generates a new value; the item lists
      what uses it.
    - `credential_rotation`: an update to a password-type argument. `rotates` and `unknown` need
-     the user; `safe` ones are listed under "Checked and safe".
+     the user. `safe` ones are listed under "Checked": the value was recovered, but the live
+     credential itself can't be read, so mention them to the user too.
+   - `output_change`: a root output will differ from the old state (pass the old state with `--from`
+     to get this check), or is gone. Other workspaces may read it; find the cause before cut-over.
 
    Then work the other sections:
    - **Not imported, `ambiguous`**: terrafound found several matching objects and lists them.
@@ -95,7 +98,7 @@ ambiguous matches, and judging whether the final plan is safe.
 ## Fixing blocked items
 
 Exit code 6 means the report has a **Blocked** section: problems in the configuration, each with
-its file and line. Items marked "stops the run" stopped terrafound before `init`. Fix each one,
+its file and line. Items marked "stops the run" stopped terrafound early (before `init`, or before planning for variables). Fix each one,
 usually with a temporary `zz_terrafound_fix_override.tf` in the root module that you delete after the
 rebuild (never point a `backend` at anything from it), then run `rebuild` again.
 
@@ -110,8 +113,11 @@ rebuild (never point a `backend` at anything from it), then run `rebuild` again.
   this directory was deployed as.
 - `lookup_scope`: lookups ran in one account. Check the IDs found for resources on that provider,
   or rebuild with `--profile` for its account.
-- Missing variables: list the unrecovered ones to the user. Names built from them will be wrong
-  until they supply the values.
+- `missing_variable`: a required variable terrafound can't probe (it only probes strings, and only
+  when the variable's validation accepts the probe). Ask the user for the value and pass it with
+  `--var`.
+- Missing variables that were probed but not recovered: list them to the user. Names built from
+  them will be wrong until they supply the values.
 
 ## Multiple workspaces
 

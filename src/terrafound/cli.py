@@ -13,9 +13,9 @@ from . import __version__, log
 from . import addr as A
 from . import preflight
 from .commit import commit
-from .decisions import EXIT_DECISIONS, collect, plan_blocked
+from .decisions import outputs as output_rows, EXIT_DECISIONS, collect, plan_blocked
 from .hcl_locals import locals_index
-from .harvest import Harvested, load_sources, parse_overrides
+from .harvest import old_outputs, Harvested, load_sources, parse_overrides
 from .localvals import patch_inputs, drop_leftover_sentinels, is_sentinel, recover
 from .plan import PlanIndex
 from .report import summarize, write
@@ -45,7 +45,11 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
                    import_only=ns.import_only, workspace=ns.workspace)
 
     atexit.register(tf.cleanup)
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    sigs = [signal.SIGINT, signal.SIGTERM]
+    # Leave SIGHUP ignored when it already is (started with nohup), so the run survives the terminal.
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        sigs.append(signal.SIGHUP)
+    for sig in sigs:
         signal.signal(sig, lambda *_: sys.exit(130))
 
     aws = None
@@ -80,7 +84,13 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
     tf.init()
     local_refs = locals_index(tf.root, tf.workdir / "tf-data")
     drop_leftover_sentinels(tf)
-    var_sentinels, plan_err = ({}, None) if ns.no_probe_vars else _sentinel_missing_vars(tf, out)
+    var_sentinels, plan_err, var_blocked = ({}, None, []) if ns.no_probe_vars else _sentinel_missing_vars(tf, out)
+    if var_blocked:
+        findings += var_blocked
+        md = write(out, summarize({}), {}, {}, {}, {}, ns.tf, blocked=findings, state_path=tf.state_path,
+                   notes=_notes(tf))
+        log.warn(f"{len(var_blocked)} required variable(s) need a value before terrafound can plan; see {md}")
+        return preflight.EXIT_BLOCKED
     resolutions: dict[str, Resolution] = {}
     sources: dict[str, str] = {}
     imported: dict[str, str] = {}
@@ -200,9 +210,13 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
         log.warn("final plan failed; state is still written")
         return 1
     summary = summarize(final)
-    decisions = collect(final, local, var_report, var_sentinels, resolutions, local_refs)
+    prior_outputs = old_outputs([Path(p) for p in ns.source or []])
+    decisions = collect(final, local, var_report, var_sentinels, resolutions, local_refs, prior_outputs)
+    # Imports that worked found their object, so the region was right for them.
+    region_guesses = {a: r.region_guess for a, r in resolutions.items() if r.region_guess and a not in imported}
     md = write(out, summary, resolutions, local, imported, sources, ns.tf, var_report, decisions, tf.state_edits,
-               blocked=findings, state_path=tf.state_path, notes=_notes(tf))
+               blocked=findings, state_path=tf.state_path, notes=_notes(tf, region_guesses),
+               outputs=output_rows(final, prior_outputs)[0])
     fp = {k: len(v) for k, v in summary.items()}
     n_open = sum(d.open for d in decisions)
     log.info(f"done: {len(imported)} imported; final plan {fp['create']} create, {fp['update']} update, "
@@ -240,6 +254,8 @@ def _remember_local_values(tf: Terraform, out: Path, local: dict, imported: dict
         if pa and pa.type in RECOVERABLE_LOCAL and a not in local and not sources.get(a, "").startswith("consumer"):
             record.setdefault(a, f"from {sources.get(a) or 'an earlier run'}")
     in_state = tf.state_addresses()
+    # Normalize, so records written with an older address format still match.
+    record = {str(pa) if (pa := A.try_parse(a)) else a: n for a, n in record.items()}
     record = {a: n for a, n in record.items() if a in in_state}
     path.write_text(json.dumps(record, indent=2, sort_keys=True))
     merged = dict(local)
@@ -251,25 +267,39 @@ def _remember_local_values(tf: Terraform, out: Path, local: dict, imported: dict
 
 def _patch_from_plan(tf: Terraform, plan: dict) -> int:
     """Apply the state-only and tags patches to every in-place update in `plan`, whatever imported the
-    resource (an earlier run, --ids, the import fallback). Returns how many arguments changed."""
+    resource (an earlier run, --ids, the import fallback), and fix the form of SAME_OBJECT arguments on
+    updates and replaces. State-only patches stay off replaces: `force_destroy` set on a resource that is
+    about to be replaced would change what destroying it does. Returns how many arguments changed."""
     from .plan import Pending
-    from .stateonly import patch
+    from .stateonly import patch, respell
 
-    pendings = {}
+    updates, replaces = {}, {}
     for rc in plan.get("resource_changes", []):
         ch = rc.get("change") or {}
         pa = A.try_parse(rc.get("address", ""))
-        if rc.get("mode") != "managed" or ch.get("actions") != ["update"] or pa is None:
+        acts = sorted(ch.get("actions") or [])
+        if rc.get("mode") != "managed" or pa is None or acts not in (["update"], ["create", "delete"]):
             continue
-        pendings[rc["address"]] = Pending(rc["address"], pa, rc["type"], rc.get("provider_name", ""),
-                                          ch.get("after") or {}, ch.get("after_unknown") or {}, None, None)
-    return patch(tf, pendings, set(pendings)) if pendings else 0
+        p = Pending(rc["address"], pa, rc["type"], rc.get("provider_name", ""), ch.get("after") or {},
+                    ch.get("after_unknown") or {}, None, None)
+        (updates if acts == ["update"] else replaces)[rc["address"]] = p
+    n = patch(tf, updates, set(updates)) if updates else 0
+    return n + (respell(tf, replaces, set(replaces)) if replaces else 0)
 
 
-def _notes(tf: Terraform) -> list[str]:
+def _notes(tf: Terraform, region_guesses: dict[str, str] | None = None) -> list[str]:
+    out = []
+    if region_guesses:
+        by_reason: dict[str, list[str]] = {}
+        for a, why in sorted(region_guesses.items()):
+            by_reason.setdefault(why, []).append(a)
+        for why, addrs in sorted(by_reason.items()):
+            shown = ", ".join(f"`{a}`" for a in addrs[:10]) + (f" and {len(addrs) - 10} more" if len(addrs) > 10 else "")
+            out.append(f"Not imported, and the lookup or rule for {shown} used a guessed region ({why}). If that "
+                       "provider uses another region, pass those IDs with `--ids`.")
     if tf.had_lockfile:
-        return []
-    return ["The root module has no `.terraform.lock.hcl`, so `init` used the newest provider versions the "
+        return out
+    return out + ["The root module has no `.terraform.lock.hcl`, so `init` used the newest provider versions the "
             "configuration allows. They can differ from the versions that wrote the old state, and the plan can show "
             "differences because of that. terrafound removed the lock file `init` created in the root module; a copy "
             f"is in `{tf.workdir / '.terraform.lock.hcl'}`."]
@@ -304,17 +334,22 @@ def _first_plan(tf: Terraform, planfile: Path, err: TerraformError, harvested: d
 
 EXIT_NOTHING_IMPORTED = 5
 
+_DECL = re.compile(r'variable "([^"]+)"')
 _MISSING_VAR = re.compile(r'variable "([^"]+)"')
 
 
-def _sentinel_missing_vars(tf: Terraform, out: Path) -> tuple[dict[str, str], TerraformError | None]:
+def _sentinel_missing_vars(tf: Terraform, out: Path) -> tuple[dict[str, str], TerraformError | None, list]:
     """Required root variables with no value (typically HCP Terraform workspace variables that are
     gone with the workspace) get a sentinel value, so the plan runs and the real value can be read
-    back later from whatever resource it was written to. Also returns the plan error, if the plan
-    fails for any other reason."""
+    back later from whatever resource it was written to. Only string variables are probed: a
+    made-up number, bool or collection can change counts and conditions. The others, and strings
+    whose validation rejects the probe, come back as blocked items. Also returns the plan error,
+    if the plan fails for any other reason."""
+    decls = preflight.variable_decls(tf.root)
     sentinels: dict[str, str] = {}
+    blocked: dict[str, preflight.Blocked] = {}
     err = None
-    for _ in range(3):
+    for _ in range(6):
         try:
             tf.plan(out / "vars-check.tfplan", refresh=False)
             err = None
@@ -323,23 +358,36 @@ def _sentinel_missing_vars(tf: Terraform, out: Path) -> tuple[dict[str, str], Te
             err = e
             missing = [m.group(1) for d in e.diagnostics if "No value for required variable" in d.summary
                        for m in [_MISSING_VAR.search(d.detail)] if m]
-            if not missing:
-                break
-            for name in missing:
-                if name in sentinels:
+            # Only root-module declarations: a child module's variable can share the name.
+            rejected = [m.group(1) for d in e.diagnostics if d.summary == "Invalid value for variable"
+                        and d.filename and "/" not in d.filename and "\\" not in d.filename
+                        for m in [_DECL.search(d.code or "")] if m and m.group(1) in sentinels]
+            for name in rejected:
+                tf.var_args.remove(f"-var={name}={sentinels.pop(name)}")
+                blocked[name] = preflight.missing_variable(
+                    name, decls.get(name), "its validation rule rejects the value terrafound probes with")
+            new = [n for n in missing if n not in sentinels and n not in blocked]
+            for name in new:
+                t = (decls.get(name) or (None,))[0]
+                if t not in (None, "string"):
+                    blocked[name] = preflight.missing_variable(
+                        name, decls.get(name), "terrafound only probes string variables")
                     continue
                 sentinels[name] = f"TFNDVAR{len(sentinels):02d}" + re.sub(r"[^A-Za-z0-9]", "", name)[:24]
                 tf.var_args.append(f"-var={name}={sentinels[name]}")
+            if not rejected and not any(n in sentinels for n in new):
+                break
     if sentinels:
         log.info(f"{len(sentinels)} required variables have no value; probing for them: {', '.join(sorted(sentinels))}")
-    return sentinels, err
+    return sentinels, err, list(blocked.values())
 
 
 def _recover_vars(tf: Terraform, out: Path, sentinels: dict[str, str]) -> dict:
     from .localvals import scan
 
     plan = _plan(tf, out / "vars-probe.tfplan") or {}
-    hits = scan(plan, sentinels)
+    unaligned: dict = {}
+    hits = scan(plan, sentinels, unaligned)
     recovered: dict[str, str] = {}
     report: dict[str, dict] = {}
     for name in sorted(sentinels):
@@ -349,8 +397,14 @@ def _recover_vars(tf: Terraform, out: Path, sentinels: dict[str, str]) -> dict:
             recovered[name] = val
             report[name] = {"recovered": True, "from": sorted(where)}
         else:
-            report[name] = {"recovered": False, "note": "no readable resource holds this value" if not vals
-                            else f"resources disagree ({len(vals)} different values)"}
+            if vals:
+                note = f"resources disagree ({len(vals)} different values)"
+            elif name in unaligned:
+                note = ("used inside a list or set where terrafound can't tell which live element matches ("
+                        + ", ".join(sorted(unaligned[name])[:3]) + ")")
+            else:
+                note = "no readable resource holds this value"
+            report[name] = {"recovered": False, "note": note}
     if recovered:
         path = out / "recovered.tfvars.json"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -380,6 +434,19 @@ def cmd_harvest(ns: argparse.Namespace) -> int:
     return 0
 
 
+def bucket_region(aws, bucket: str) -> str | None:
+    """The bucket's region from GetBucketLocation, or None if it can't be read."""
+    from .aws import BotoCoreError, ClientError
+
+    try:
+        loc = aws.client("s3").get_bucket_location(Bucket=bucket).get("LocationConstraint")
+    except (BotoCoreError, ClientError) as e:
+        log.debug(f"get_bucket_location {bucket}: {e}")
+        return None
+    # us-east-1 buckets report no constraint; "EU" is the legacy name of eu-west-1.
+    return {None: "us-east-1", "": "us-east-1", "EU": "eu-west-1"}.get(loc, loc)
+
+
 def cmd_push(ns: argparse.Namespace) -> int:
     from .aws import Aws
 
@@ -399,7 +466,12 @@ def cmd_push(ns: argparse.Namespace) -> int:
         raise SystemExit("terrafound: this state still contains terrafound probe values ("
                          + ", ".join(probes + var_probes) + "); run `terrafound rebuild` again to clean it up, "
                          "or pass --force if they are real values")
-    s3 = Aws(profile=ns.profile, default_region=ns.region).client("s3")
+    aws = Aws(profile=ns.profile, default_region=ns.region)
+    region = bucket_region(aws, bucket)
+    if region is None:
+        region = ns.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or aws.default_region
+        log.warn(f"couldn't read the region of bucket {bucket}; the backend block below uses {region}. Check it.")
+    s3 = aws.client("s3", region)
     body = Path(ns.state).read_bytes()
     kw = {"Bucket": bucket, "Key": key, "Body": body, "ContentType": "application/json"}
     if ns.kms_key_id:
@@ -420,7 +492,7 @@ def cmd_push(ns: argparse.Namespace) -> int:
         '  backend "s3" {\n'
         f'    bucket       = "{bucket}"\n'
         f'    key          = "{key}"\n'
-        f'    region       = "{ns.region or os.environ.get("AWS_REGION", "us-east-1")}"\n'
+        f'    region       = "{region}"\n'
         "    encrypt      = true\n"
         "    use_lockfile = true\n"
         "  }\n"

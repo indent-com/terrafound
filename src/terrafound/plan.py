@@ -20,6 +20,7 @@ class Pending:
     after_unknown: dict
     config: dict | None
     region: str | None
+    region_guess: str = ""  # why `region` is the default region rather than the provider's, if it is
 
     @property
     def provider_short(self) -> str:
@@ -118,6 +119,7 @@ class PlanIndex:
                     after_unknown=ch.get("after_unknown") or {},
                     config=cfg,
                     region=self.region_for(cfg),
+                    region_guess=self.region_guess(cfg) if rc.get("provider_name", "").endswith("/aws") else "",
                 )
             )
         return out
@@ -140,6 +142,25 @@ class PlanIndex:
                 if isinstance(v, str):
                     return v
         return self.default_region
+
+    def region_guess(self, cfg: dict | None) -> str:
+        """Why region_for fell back to the default region, or "" if it read the provider's region
+        (or the provider sets none, so it uses the same environment default terrafound does)."""
+        if not cfg:
+            return "no configuration found for this resource"
+        pcs = (self.raw.get("configuration") or {}).get("provider_config") or {}
+        pc = pcs.get(cfg.get("provider_config_key", ""))
+        if pc is None:
+            return f"no provider configuration `{cfg.get('provider_config_key', '')}` found"
+        expr = (pc.get("expressions") or {}).get("region")
+        if not expr or "constant_value" in expr:
+            return ""
+        for ref in expr.get("references", []):
+            if ref.startswith("var.") and not pc.get("module_address"):
+                if isinstance((self.raw.get("variables") or {}).get(ref[4:], {}).get("value"), str):
+                    return ""
+        refs = ", ".join(expr.get("references", [])) or "an expression"
+        return f"the provider's region comes from {refs}, which terrafound can't evaluate"
 
     def closure(self, config_key: str) -> set[str]:
         """Config keys `config_key` depends on, transitively, looking through module outputs."""

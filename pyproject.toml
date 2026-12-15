@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "terrafound"
-version = "0.2.0"
+version = "0.2.1"
 description = "Rebuild lost Terraform state from your code and your cloud."
 readme = "README.md"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: System :: Systems Administration",
 ]
-dependencies = ["boto3>=1.34"]
+dependencies = ["boto3>=1.35.2"]  # S3 conditional writes (IfNoneMatch)
 
 [project.urls]
 Homepage = "https://github.com/indent-com/terrafound"
