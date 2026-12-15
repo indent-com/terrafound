@@ -45,6 +45,9 @@ CTX = Ctx(account_id="111122223333", partition="aws", region="us-east-1")
         ("aws_eks_node_group", {"cluster_name": "c", "node_group_name": "ng"}, "c:ng"),
         ("aws_sqs_queue", {"url": "https://sqs.us-east-1.amazonaws.com/1/q"}, "https://sqs.us-east-1.amazonaws.com/1/q"),
         ("aws_iam_account_password_policy", {}, "iam-account-password-policy"),
+        ("aws_autoscaling_policy", {"autoscaling_group_name": "web-20210705232622897600000006",
+                                    "name": "Maintain CPU at 50%"},
+         "web-20210705232622897600000006/Maintain CPU at 50%"),
         ("aws_ecs_cluster_capacity_providers", {"cluster_name": "main"}, "main"),
         ("aws_ecs_capacity_provider", {"name": "asg"}, "arn:aws:ecs:us-east-1:111122223333:capacity-provider/asg"),
         ("aws_ecs_capacity_provider", {"name": "asg", "region": "eu-west-1"},
@@ -95,6 +98,10 @@ def test_rule(type_, values, want):
         ("aws_security_group_rule", {"security_group_id": "sg-1", "type": "ingress", "protocol": "tcp",
                                      "from_port": 443, "to_port": 443}, None),
         ("aws_sqs_queue", {"name": "q"}, {"url": True}),
+        # The group's name comes from name_prefix, so it's known once the group is imported.
+        ("aws_autoscaling_policy", {"name": "Maintain CPU at 50%"}, {"autoscaling_group_name": True}),
+        # The importer splits the ID on "/".
+        ("aws_autoscaling_policy", {"autoscaling_group_name": "web", "name": "scale/out"}, None),
         # A name_prefix leaves the name unknown.
         ("aws_autoscaling_group", {"name_prefix": "web-"}, {"name": True}),
         # The share is not imported yet.

@@ -193,6 +193,15 @@ def secret_version(v: V, c: Ctx) -> str | None:
     return f"{sid}|{ver}" if sid and ver else None
 
 
+def autoscaling_policy(v: V, c: Ctx) -> str | None:
+    # The importer splits on "/" (v5 into two parts at the first one, v6 into exactly two), so a name
+    # that holds one can't be imported either way.
+    asg, name = v["autoscaling_group_name"], v["name"]
+    if not isinstance(asg, str) or not isinstance(name, str) or "/" in asg or "/" in name:
+        return None
+    return f"{asg}/{name}"
+
+
 def glue_catalog_database(v: V, c: Ctx) -> str | None:
     # catalog_id defaults to the account ID; the plan has it unknown when the config omits it.
     catalog, name = v["catalog_id"] or c.account_id, v["name"]
@@ -287,6 +296,7 @@ RULES: dict[str, Rule] = {
     "aws_eks_access_policy_association": fmt("{cluster_name}#{principal_arn}#{policy_arn}"),
     "aws_eks_fargate_profile": fmt("{cluster_name}:{fargate_profile_name}"),
     "aws_ecs_cluster": attr("name"),
+    "aws_autoscaling_policy": autoscaling_policy,
     "aws_ecs_cluster_capacity_providers": attr("cluster_name"),
     "aws_ecs_capacity_provider": first(attr("arn"),
                                        fmt("arn:{partition}:ecs:{region}:{account_id}:capacity-provider/{name}")),
@@ -375,6 +385,7 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_acm_certificate_validation",
     "aws_s3_bucket_acl",
     "aws_secretsmanager_secret_version",
+    "aws_autoscaling_policy",  # the state ID is the policy name; the import ID is <asg name>/<policy name>
     "aws_wafv2_ip_set",
     "aws_wafv2_web_acl",
     "aws_service_discovery_private_dns_namespace",
