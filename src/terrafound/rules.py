@@ -193,6 +193,25 @@ def secret_version(v: V, c: Ctx) -> str | None:
     return f"{sid}|{ver}" if sid and ver else None
 
 
+def glue_catalog_database(v: V, c: Ctx) -> str | None:
+    # catalog_id defaults to the account ID; the plan has it unknown when the config omits it.
+    catalog, name = v["catalog_id"] or c.account_id, v["name"]
+    return f"{catalog}:{name}" if catalog and name else None
+
+
+def glue_catalog_table(v: V, c: Ctx) -> str | None:
+    catalog, db, name = v["catalog_id"] or c.account_id, v["database_name"], v["name"]
+    return f"{catalog}:{db}:{name}" if catalog and db and name else None
+
+
+def ecs_service(v: V, c: Ctx) -> str | None:
+    # The importer splits `cluster-name/service-name` on "/", so a cluster ARN has to become its name.
+    cluster, name = v["cluster"], v["name"]
+    if not isinstance(cluster, str) or not name:
+        return None
+    return f"{cluster.rsplit('/', 1)[-1] if cluster.startswith('arn:') else cluster}/{name}"
+
+
 def budgets(v: V, c: Ctx) -> str | None:
     name = v["name"]
     acct = v["account_id"] or c.account_id
@@ -268,6 +287,13 @@ RULES: dict[str, Rule] = {
     "aws_eks_access_policy_association": fmt("{cluster_name}#{principal_arn}#{policy_arn}"),
     "aws_eks_fargate_profile": fmt("{cluster_name}:{fargate_profile_name}"),
     "aws_ecs_cluster": attr("name"),
+    "aws_ecs_cluster_capacity_providers": attr("cluster_name"),
+    "aws_ecs_capacity_provider": first(attr("arn"),
+                                       fmt("arn:{partition}:ecs:{region}:{account_id}:capacity-provider/{name}")),
+    "aws_ecs_account_setting_default": attr("name"),
+    "aws_autoscaling_group": attr("name"),
+    "aws_ec2_instance_state": attr("instance_id"),
+    "aws_ecs_service": ecs_service,
     # Known in old state files only; a plan leaves it unknown, so the AWS lookup picks the revision.
     "aws_ecs_task_definition": attr("arn"),
     "aws_lambda_function": attr("function_name"),
@@ -280,6 +306,11 @@ RULES: dict[str, Rule] = {
     "aws_route_table_association": rta_id,
     "aws_security_group_rule": sg_rule,
     "aws_main_route_table_association": None,  # type: ignore[dict-item]
+    "aws_route53_vpc_association_authorization": fmt("{zone_id}:{vpc_id}"),
+    "aws_lb_listener_certificate": fmt("{listener_arn}_{certificate_arn}"),
+    # RAM
+    "aws_ram_principal_association": fmt("{resource_share_arn},{principal}"),
+    "aws_ram_resource_association": fmt("{resource_share_arn},{resource_arn}"),
     # Databases / caches
     "aws_db_subnet_group": attr("name"),
     "aws_db_parameter_group": attr("name"),
@@ -294,8 +325,20 @@ RULES: dict[str, Rule] = {
     "aws_elasticache_cluster": attr("cluster_id"),
     "aws_elasticache_serverless_cache": attr("name"),
     "aws_dynamodb_table": attr("name"),
+    "aws_athena_workgroup": attr("name"),
+    "aws_athena_database": attr("name"),
+    "aws_glue_catalog_database": glue_catalog_database,
+    "aws_glue_catalog_table": glue_catalog_table,
+    # SES
+    "aws_ses_domain_dkim": attr("domain"),
+    "aws_sesv2_email_identity": attr("email_identity"),
+    "aws_sesv2_email_identity_mail_from_attributes": attr("email_identity"),
     # CloudFront
     "aws_cloudfront_function": attr("name"),
+    # The state `id` of these is only part of the import ID. It's known in an old state file, not in a plan.
+    "aws_wafv2_ip_set": fmt("{id}/{name}/{scope}"),
+    "aws_wafv2_web_acl": fmt("{id}/{name}/{scope}"),
+    "aws_service_discovery_private_dns_namespace": fmt("{id}:{vpc}"),
     # Misc
     "aws_backup_vault": attr("name"),
     "aws_accessanalyzer_analyzer": attr("analyzer_name"),
@@ -308,6 +351,9 @@ RULES: dict[str, Rule] = {
     "datadog_logs_metric": attr("name"),
     "datadog_spans_metric": attr("name"),
     "datadog_metric_metadata": attr("metric"),
+    # Tailscale: a service's name (`svc:...`) is its ID; a logstream configuration's ID is its log type
+    "tailscale_service": attr("name"),
+    "tailscale_logstream_configuration": attr("log_type"),
 }
 RULES = {k: v for k, v in RULES.items() if v is not None}
 
@@ -329,6 +375,10 @@ STATE_ID_NOT_IMPORTABLE = {
     "aws_acm_certificate_validation",
     "aws_s3_bucket_acl",
     "aws_secretsmanager_secret_version",
+    "aws_wafv2_ip_set",
+    "aws_wafv2_web_acl",
+    "aws_service_discovery_private_dns_namespace",
+    "aws_ecs_service",  # state id is the service ARN; import takes cluster-name/service-name
     "aws_ecs_task_definition",  # the state ID is the family; the import ID is a revision ARN
     "random_password",
     "random_string",
@@ -361,8 +411,10 @@ def shown_id(type_: str, rid: str | None) -> str | None:
     return f"<redacted, {len(rid)} characters>"
 
 
-# Local-only resources that cannot be imported at all.
-UNRECOVERABLE = {"tls_private_key", "tls_self_signed_cert", "tls_cert_request", "tls_locally_signed_cert"}
+# Resources that cannot be imported at all, so applying creates a new one. Most are local-only;
+# tailscale_aws_external_id is minted by the Tailscale API, which has no way to read one back.
+UNRECOVERABLE = {"tls_private_key", "tls_self_signed_cert", "tls_cert_request", "tls_locally_signed_cert",
+                 "tailscale_aws_external_id"}
 
 
 def rule_id(type_: str, values: dict, unknown: dict | None, ctx: Ctx) -> str | None:
