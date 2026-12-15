@@ -346,9 +346,24 @@ def test_vpc_endpoint_filters_on_type_and_narrows_on_route_tables():
 def test_vpc_endpoint_narrows_on_tags():
     from terrafound.aws import l_vpce
 
+    v = V({**S3_GATEWAY_AFTER, "tags": {"Name": "s3"}, "tags_all": {"Name": "s3"}})
+    got = l_vpce(FakeVpcEndpoints(S3_GATEWAYS), v, "us-east-1", None, None)
+    assert got.candidates == ["vpce-2"] and not got.weak and got.evidence == "VPC ID, service name and tags"
+
+
+def test_vpc_endpoint_default_or_unknown_tags_narrow_but_stay_weak():
+    from terrafound.aws import l_vpce
+
+    # Only default tags: another stack's endpoint with the same defaults would match.
     v = V({**S3_GATEWAY_AFTER, "tags_all": {"Name": "s3"}})
     got = l_vpce(FakeVpcEndpoints(S3_GATEWAYS), v, "us-east-1", None, None)
-    assert got.candidates == ["vpce-2"] and got.evidence == "VPC ID, service name and tags"
+    assert got.candidates == ["vpce-2"] and got.weak
+    assert got.evidence == ("VPC ID, service name and tags (the resource sets no tags of its own, "
+                            "only default tags)")
+    # Plan JSON leaves the unknown tag out, so only the known ones were compared.
+    v = V({**S3_GATEWAY_AFTER, "tags": {"Name": "s3"}}, {"tags": {"Owner": True}})
+    got = l_vpce(FakeVpcEndpoints(S3_GATEWAYS), v, "us-east-1", None, None)
+    assert got.candidates == ["vpce-2"] and got.weak and got.evidence.endswith("(some tag values unknown)")
 
 
 def test_vpc_endpoint_stays_ambiguous_without_evidence():

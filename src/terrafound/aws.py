@@ -432,7 +432,19 @@ def l_vpce(a: Aws, v: V, region: str, p, idx) -> list[str] | Lookup:
         if narrowed and len(narrowed) < len(eps):
             eps, used = narrowed, used + [what]
     ids = [x["VpcEndpointId"] for x in eps]
-    return Lookup(ids, evidence="VPC ID, service name and " + ", ".join(used)) if used else ids
+    if not used:
+        return ids
+    evidence = "VPC ID, service name and " + ", ".join(used)
+    if "tags" not in used:
+        return Lookup(ids, evidence=evidence)
+    # tags_all alone is the provider's default_tags, which every endpoint from this stack (or another
+    # stack with the same defaults) carries, and plan JSON leaves unknown tag values out. So only the
+    # resource's own tags, all known, are strong evidence.
+    unknown = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
+    if v["tags"] and not unknown:
+        return Lookup(ids, evidence=evidence)
+    why = "some tag values unknown" if unknown else "the resource sets no tags of its own, only default tags"
+    return Lookup(ids, weak=True, evidence=f"{evidence} ({why})")
 
 
 def l_flow_log(a: Aws, v: V, region: str, p, idx) -> list[str]:
