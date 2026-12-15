@@ -283,3 +283,29 @@ def test_untagged_eip_uses_the_allocation_its_imported_consumer_uses():
     p = pending("aws_eip.nat", "aws_eip", {})
     got = l_eip(FakeEc2(ADDRS), V(p.after), "us-east-1", p, eip_index("eipalloc-7"))
     assert got.candidates == ["eipalloc-7"] and not got.weak
+
+
+def test_eip_evidence_stays_within_the_module_instance_and_instance_key():
+    from terrafound.aws import l_eip
+
+    def index(nat_addr, refs):
+        mods = {"vpc": {"module": {"resources": [
+            {"address": "aws_eip.nat", "mode": "managed", "type": "aws_eip", "name": "nat", "expressions": {}},
+            {"address": "aws_nat_gateway.this", "mode": "managed", "type": "aws_nat_gateway", "name": "this",
+             "expressions": {"allocation_id": {"references": refs}}}]}}}
+        return PlanIndex.load({"configuration": {"root_module": {"module_calls": mods}}, "resource_changes": [
+            {"address": nat_addr, "mode": "managed", "type": "aws_nat_gateway",
+             "change": {"actions": ["update"], "before": {"allocation_id": "eipalloc-a"}, "after": {}}}]})
+
+    p = pending('module.vpc["b"].aws_eip.nat', "aws_eip", {})
+    assert l_eip(FakeEc2([]), V({}), "us-east-1", p, index('module.vpc["a"].aws_nat_gateway.this',
+                                                           ["aws_eip.nat.id", "aws_eip.nat"])) == []
+    tagged = FakeEc2([{"AllocationId": "eipalloc-a", "tags": {"env": "p"}}, {"AllocationId": "eipalloc-b", "tags": {"env": "p"}}])
+    p1 = pending("module.vpc.aws_eip.nat[1]", "aws_eip", {"tags_all": {"env": "p"}})
+    got = l_eip(tagged, V(p1.after), "us-east-1", p1, index("module.vpc.aws_nat_gateway.this[0]",
+                                                             ["aws_eip.nat", "count.index"]))
+    assert got.weak
+    p0 = pending("module.vpc.aws_eip.nat[0]", "aws_eip", {"tags_all": {"env": "p"}})
+    got = l_eip(tagged, V(p0.after), "us-east-1", p0, index("module.vpc.aws_nat_gateway.this",
+                                                             ["aws_eip.nat[0].id", "aws_eip.nat[0]", "aws_eip.nat"]))
+    assert got.candidates == ["eipalloc-a"] and not got.weak

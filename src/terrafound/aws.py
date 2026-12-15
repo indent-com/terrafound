@@ -314,8 +314,9 @@ def l_eip(a: Aws, v: V, region: str, p, idx) -> "Lookup | list[str]":
 
 
 def _allocations_in_use(p: "Pending", idx: "PlanIndex") -> dict[str, str]:
-    """allocation ID -> address, for imported NAT gateways and EIP associations whose configured
-    `allocation_id` refers to this EIP."""
+    """allocation ID -> address, for imported NAT gateways and EIP associations in the same module
+    instance whose configured `allocation_id` refers to this EIP. For an EIP with an instance key,
+    only references to that exact instance count (`aws_eip.nat[0]`, not `aws_eip.nat[count.index]`)."""
     from .plan import _absolute, _collect_refs, _normalize
 
     out: dict[str, str] = {}
@@ -326,13 +327,18 @@ def _allocations_in_use(p: "Pending", idx: "PlanIndex") -> dict[str, str]:
         pa = A.try_parse(address)
         if not isinstance(before, dict) or not isinstance(before.get("allocation_id"), str) or pa is None:
             continue
+        if pa.modules != p.addr.modules:
+            continue
         cfg = idx.config_resources.get(pa.config_key) or {}
         refs: set[str] = set()
         _collect_refs(((cfg.get("expressions") or {}).get("allocation_id")) or {}, refs)
         prefix = "".join(f"module.{m.name}." for m in pa.modules)
         keys = {_absolute(prefix, r) for r in idx.through_locals(prefix, refs) if _normalize(r)}
-        if p.addr.config_key in keys:
-            out[before["allocation_id"]] = address
+        if p.addr.config_key not in keys:
+            continue
+        if p.addr.key is not None and str(A.Address((), "managed", p.type, p.addr.name, p.addr.key)) not in refs:
+            continue
+        out[before["allocation_id"]] = address
     return out
 
 
