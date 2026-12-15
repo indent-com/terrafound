@@ -380,6 +380,19 @@ def cmd_harvest(ns: argparse.Namespace) -> int:
     return 0
 
 
+def bucket_region(aws, bucket: str) -> str | None:
+    """The bucket's region from GetBucketLocation, or None if it can't be read."""
+    from .aws import BotoCoreError, ClientError
+
+    try:
+        loc = aws.client("s3").get_bucket_location(Bucket=bucket).get("LocationConstraint")
+    except (BotoCoreError, ClientError) as e:
+        log.debug(f"get_bucket_location {bucket}: {e}")
+        return None
+    # us-east-1 buckets report no constraint; "EU" is the legacy name of eu-west-1.
+    return {None: "us-east-1", "": "us-east-1", "EU": "eu-west-1"}.get(loc, loc)
+
+
 def cmd_push(ns: argparse.Namespace) -> int:
     from .aws import Aws
 
@@ -399,7 +412,12 @@ def cmd_push(ns: argparse.Namespace) -> int:
         raise SystemExit("terrafound: this state still contains terrafound probe values ("
                          + ", ".join(probes + var_probes) + "); run `terrafound rebuild` again to clean it up, "
                          "or pass --force if they are real values")
-    s3 = Aws(profile=ns.profile, default_region=ns.region).client("s3")
+    aws = Aws(profile=ns.profile, default_region=ns.region)
+    region = bucket_region(aws, bucket)
+    if region is None:
+        region = ns.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or aws.default_region
+        log.warn(f"couldn't read the region of bucket {bucket}; the backend block below uses {region}. Check it.")
+    s3 = aws.client("s3", region)
     body = Path(ns.state).read_bytes()
     kw = {"Bucket": bucket, "Key": key, "Body": body, "ContentType": "application/json"}
     if ns.kms_key_id:
@@ -420,7 +438,7 @@ def cmd_push(ns: argparse.Namespace) -> int:
         '  backend "s3" {\n'
         f'    bucket       = "{bucket}"\n'
         f'    key          = "{key}"\n'
-        f'    region       = "{ns.region or os.environ.get("AWS_REGION", "us-east-1")}"\n'
+        f'    region       = "{region}"\n'
         "    encrypt      = true\n"
         "    use_lockfile = true\n"
         "  }\n"
