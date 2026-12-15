@@ -28,6 +28,25 @@ resource "aws_iam_role_policy_attachment" "read" {
   policy_arn = aws_iam_policy.read.arn
 }
 
+# A prefixed policy's name and ARN are unknown in the plan; the lookup finds it by prefix and tags.
+resource "aws_iam_policy" "write" {
+  name_prefix = "${var.name}-write-"
+  tags        = { Name = "${var.name}-write" }
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = ["s3:PutObject"], Resource = "*" }]
+  })
+}
+
+resource "aws_iam_group" "this" {
+  name = var.name
+}
+
+resource "aws_iam_group_policy_attachment" "write" {
+  group      = aws_iam_group.this.name
+  policy_arn = aws_iam_policy.write.arn
+}
+
 resource "aws_iam_role_policy" "inline" {
   name = "inline"
   role = aws_iam_role.this.id

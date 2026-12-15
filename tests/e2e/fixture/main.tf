@@ -105,6 +105,27 @@ resource "aws_s3_bucket_public_access_block" "logs" {
   restrict_public_buckets = true
 }
 
+# The plan doesn't know a prefixed bucket's name, so neither the rule nor the policy below can resolve until
+# the lookup finds the bucket by prefix and tags.
+resource "aws_s3_bucket" "assets" {
+  bucket_prefix = "e2e-assets-"
+  tags          = { Name = "e2e-assets" }
+}
+
+resource "aws_s3_bucket_policy" "assets" {
+  bucket = aws_s3_bucket.assets.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = "${aws_s3_bucket.assets.arn}/*"
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
+    }]
+  })
+}
+
 resource "aws_cloudwatch_log_group" "app" {
   name              = "/e2e/app"
   retention_in_days = 14

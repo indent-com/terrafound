@@ -7,6 +7,7 @@ import IDs: one means resolved, several means ambiguous (the agent or the user p
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
@@ -455,11 +456,46 @@ def _sg_rule(egress: bool):
     return fn
 
 
-def l_vpce(a: Aws, v: V, region: str, p, idx) -> list[str]:
+def l_vpce(a: Aws, v: V, region: str, p, idx) -> list[str] | Lookup:
     if not v["vpc_id"] or not v["service_name"]:
         return []
     f = [_f("vpc-id", v["vpc_id"]), _f("service-name", v["service_name"]), _f("vpc-endpoint-state", "available", "pending", "pendingAcceptance")]
-    return [x["VpcEndpointId"] for x in a.paginate("ec2", region, "describe_vpc_endpoints", "VpcEndpoints", Filters=f)]
+    if v["vpc_endpoint_type"]:
+        f.append(_f("vpc-endpoint-type", v["vpc_endpoint_type"]))
+    eps = a.paginate("ec2", region, "describe_vpc_endpoints", "VpcEndpoints", Filters=f)
+    if len(eps) < 2:
+        return [x["VpcEndpointId"] for x in eps]
+    # A VPC can hold several endpoints for one service (two S3 gateways on different route tables).
+    # Narrow on what the config pins down; a step that matches nothing is skipped.
+    checks = []
+    if v["route_table_ids"]:
+        want_rt = set(v["route_table_ids"])
+        checks.append(("route tables", lambda x: set(x.get("RouteTableIds") or []) == want_rt))
+    if v["subnet_ids"]:
+        want_sn = set(v["subnet_ids"])
+        checks.append(("subnets", lambda x: set(x.get("SubnetIds") or []) == want_sn))
+    tags = v["tags_all"] or v["tags"]
+    if isinstance(tags, dict):
+        checks.append(("tags", lambda x: tags.items() <= {t["Key"]: t["Value"] for t in x.get("Tags") or []}.items()))
+    used = []
+    for what, keep in checks:
+        narrowed = [x for x in eps if keep(x)]
+        if narrowed and len(narrowed) < len(eps):
+            eps, used = narrowed, used + [what]
+    ids = [x["VpcEndpointId"] for x in eps]
+    if not used:
+        return ids
+    evidence = "VPC ID, service name and " + ", ".join(used)
+    if "tags" not in used:
+        return Lookup(ids, evidence=evidence)
+    # tags_all alone is the provider's default_tags, which every endpoint from this stack (or another
+    # stack with the same defaults) carries, and plan JSON leaves unknown tag values out. So only the
+    # resource's own tags, all known, are strong evidence.
+    unknown = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
+    if v["tags"] and not unknown:
+        return Lookup(ids, evidence=evidence)
+    why = "some tag values unknown" if unknown else "the resource sets no tags of its own, only default tags"
+    return Lookup(ids, weak=True, evidence=f"{evidence} ({why})")
 
 
 def l_flow_log(a: Aws, v: V, region: str, p, idx) -> list[str]:
@@ -806,8 +842,112 @@ def l_private_dns_ns(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return out
 
 
+# A name generated from `bucket_prefix` or `name_prefix` is the prefix and 26 lowercase hex digits. The AWS
+# provider draws them at random from a hex alphabet in v6; older versions used terraform-plugin-sdk's
+# id.PrefixedUniqueId (a timestamp and a hex counter), which fits the same pattern.
+_UNIQUE_SUFFIX = "[0-9a-f]{26}"
+
+
+def _prefixed(prefix: str, suffix: str = "") -> re.Pattern:
+    return re.compile(re.escape(prefix) + _UNIQUE_SUFFIX + re.escape(suffix))
+
+
+def _prefix_match(v: V, label: str, ids: list[str], live_tags: Callable[[str], "dict | None"]) -> Lookup:
+    """Pick between objects whose name fits a configured prefix. Another configuration can use the same
+    prefix, so a prefix alone is weak. The resource's own `tags`, all known, carried by the live object
+    make the match strong. `tags_all` alone holds only the provider's default_tags, which every resource
+    from the same stack (or another stack with the same defaults) carries, so it narrows but stays weak.
+    `live_tags` returns None when an object's tags can't be read; that object counts as untagged."""
+    if not ids:
+        return Lookup()
+    own = {k: val for k, val in (v["tags"] or {}).items() if isinstance(val, str)}
+    want = {k: val for k, val in (v["tags_all"] or v["tags"] or {}).items() if isinstance(val, str)}
+    if want:
+        partial = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
+        txt = _tags_txt(v)
+        tagged = [i for i in ids if want.items() <= (live_tags(i) or {}).items()]
+        if tagged and own and not partial:
+            return Lookup(tagged, evidence=f"{label} and tags {txt}")
+        if tagged:
+            why = "some tag values unknown" if partial else "the resource sets no tags of its own"
+            return Lookup(tagged, weak=True, evidence=f"{label} and default tags {txt} only ({why})"
+                          if not own else f"{label} and tags {txt} ({why})")
+    if len(ids) == 1:
+        why = "its tags differ from the configured tags" if want else "no known tags"
+        return Lookup(ids, weak=True, evidence=f"{label} only ({why})")
+    return Lookup(ids, weak=True, evidence=label + (", none with the configured tags" if want else ""))
+
+
+def _accepts(client, op: str, param: str) -> bool:
+    shape = client.meta.service_model.operation_model(op).input_shape
+    return shape is not None and param in shape.members
+
+
 def _code(e: ClientError) -> str:
     return e.response.get("Error", {}).get("Code", "")
+
+
+# A bucket that is denied to us (an SCP or bucket policy) or deleted since ListBuckets. One such bucket
+# shouldn't fail the lookup for the others.
+_BUCKET_GONE = ("AccessDenied", "NoSuchBucket")
+
+
+def _bucket_region(a: Aws, b: dict, region: str) -> str | None:
+    """None when the bucket's location can't be read; the bucket is then skipped."""
+    if b.get("BucketRegion"):
+        return b["BucketRegion"]
+    try:
+        loc = a.client("s3", region).get_bucket_location(Bucket=b["Name"]).get("LocationConstraint")
+    except ClientError as e:
+        if _code(e) in _BUCKET_GONE:
+            log.debug(f"skipping bucket {b['Name']}: {describe_error(e)}")
+            return None
+        raise
+    return {None: "us-east-1", "": "us-east-1", "EU": "eu-west-1"}.get(loc, loc)
+
+
+def _bucket_tags(a: Aws, bucket: str, region: str) -> dict[str, str] | None:
+    """None when the tags can't be read, so the bucket stays a prefix-only candidate."""
+    try:
+        tag_set = a.client("s3", region).get_bucket_tagging(Bucket=bucket).get("TagSet", [])
+    except ClientError as e:
+        if _code(e) in ("NoSuchTagSet", "NoSuchTagSetError"):
+            return {}
+        if _code(e) in _BUCKET_GONE:
+            log.debug(f"can't read the tags of bucket {bucket}: {describe_error(e)}")
+            return None
+        raise
+    return {t["Key"]: t["Value"] for t in tag_set}
+
+
+def l_s3_bucket_prefix(a: Aws, v: V, region: str, p, idx):
+    """A bucket configured with `bucket_prefix`. With `bucket`, the rule has the import ID."""
+    prefix = v["bucket_prefix"]
+    if v["bucket"] or not isinstance(prefix, str):
+        return []
+    suffix = f"-{a.identity()[0]}-{region}-an" if v["bucket_namespace"] == "account-regional" else ""
+    name = _prefixed(prefix, suffix)
+    s3 = a.client("s3", region)
+    # Older botocore models lack these parameters (1.34.0 has none, 1.34.162 no Prefix) and BucketRegion in the
+    # result. AWS rejects unpaged ListBuckets for accounts with a bucket quota above 10,000.
+    kw = {k: val for k, val in (("Prefix", prefix), ("MaxBuckets", 10000)) if _accepts(s3, "ListBuckets", k)}
+    hits = [b for b in a.paginate("s3", region, "list_buckets", "Buckets", **kw) if name.fullmatch(b.get("Name", ""))]
+    names = [b["Name"] for b in hits if _bucket_region(a, b, region) == region]
+    return _prefix_match(v, f"bucket_prefix {prefix}", names, lambda b: _bucket_tags(a, b, region))
+
+
+def l_iam_policy_prefix(a: Aws, v: V, region: str, p, idx):
+    """A policy configured with `name_prefix`. With `name`, the rule has the import ID (the ARN)."""
+    prefix = v["name_prefix"]
+    if v["name"] or not isinstance(prefix, str) or v.unknown.get("path") is True:
+        return []
+    path = v["path"] or "/"
+    name = _prefixed(prefix)
+    pols = a.paginate("iam", region, "list_policies", "Policies", Scope="Local", PathPrefix=path)
+    arns = [x["Arn"] for x in pols if x.get("Path") == path and name.fullmatch(x.get("PolicyName", ""))]
+    label = f"name_prefix {prefix}" + (f" and path {path}" if path != "/" else "")
+    return _prefix_match(v, label, arns, lambda arn: {
+        t["Key"]: t["Value"] for t in a.paginate("iam", region, "list_policy_tags", "Tags", PolicyArn=arn)})
 
 
 def _task_def(a: Aws, region: str, ref: str) -> dict | None:
@@ -1023,6 +1163,8 @@ LOOKUPS: dict[str, Callable] = {
     "aws_vpclattice_resource_configuration": l_lattice_rcfg,
     "aws_vpclattice_resource_gateway": l_lattice_rgw,
     "aws_service_discovery_private_dns_namespace": l_private_dns_ns,
+    "aws_s3_bucket": l_s3_bucket_prefix,
+    "aws_iam_policy": l_iam_policy_prefix,
     "aws_ecs_task_definition": l_task_definition,
     "aws_lb_listener_rule": l_listener_rule,
     "aws_alb_listener_rule": l_listener_rule,
