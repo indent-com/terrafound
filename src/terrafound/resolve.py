@@ -30,11 +30,12 @@ class Resolution:
     source: str = ""
     candidates: list[str] = field(default_factory=list)
     note: str = ""
+    region_guess: str = ""  # set when lookups and rules used the default region
     scope: str = ""  # region; the same ID in two regions is two objects
 
     def to_json(self) -> dict:
         d = {"address": self.address, "type": self.type, "status": self.status}
-        for k in ("id", "source", "note"):
+        for k in ("id", "source", "note", "region_guess"):
             if getattr(self, k):
                 d[k] = getattr(self, k)
         if self.id:
@@ -114,7 +115,7 @@ def resolve(
     for r in out:
         p = guessed.get(r.address)
         if p and r.status not in (LOCAL_VALUE, NO_REMOTE, UNRECOVERABLE_S):
-            r.note = (r.note + "; " if r.note else "") + f"region {p.region} is a guess: {p.region_guess}"
+            r.region_guess = f"region {p.region} is a guess: {p.region_guess}"
     return out
 
 

@@ -219,5 +219,7 @@ def test_region_guess_is_recorded():
     assert ps["aws_sqs_queue.b"].region == "us-east-1" and "local.region" in ps["aws_sqs_queue.b"].region_guess
     assert ps["aws_sqs_queue.c"].region_guess == ""
     res = {r.address: r for r in resolve(list(ps.values()), idx, {}, None)}
-    assert "region us-east-1 is a guess" in res["aws_sqs_queue.b"].note
-    assert "guess" not in res["aws_sqs_queue.a"].note
+    assert "region us-east-1 is a guess" in res["aws_sqs_queue.b"].region_guess
+    assert "guess" not in res["aws_sqs_queue.b"].note
+    assert res["aws_sqs_queue.a"].region_guess == ""
+    assert "region_guess" in res["aws_sqs_queue.b"].to_json()
