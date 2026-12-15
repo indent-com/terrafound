@@ -160,10 +160,13 @@ def _pair_elements(before: list, after: list, needles: list[str]) -> dict[int, i
     """Pair changed elements of `after` that contain probes with elements of `before`. Lists and
     sets look the same in plan JSON, and a set can reorder when a value changes, so position isn't
     trusted. A candidate must have changed (it isn't in `after`) and have the same text around
-    every probe. Agreement on the other values narrows it further when that leaves a candidate (a
-    sibling value can be drifting). Pairs are accepted only when unique, removing paired elements
-    from the other candidate lists until nothing changes."""
+    every probe. Agreement on the other values narrows it further; when nothing agrees (a sibling
+    value is drifting), the looser match is used only if the list gains or loses no elements, so a
+    new element can't take an existing one's value. A pair is accepted only when it is the
+    element's single candidate and no other element has that same single candidate; accepted pairs
+    drop out of the other candidate lists until nothing changes."""
     changed = [j for j, b in enumerate(before) if b not in after]
+    added = [k for k, a in enumerate(after) if a not in before]
     cands: dict[int, list[int]] = {}
     for k, elem in enumerate(after):
         leaves = list(_leaves(elem))
@@ -173,10 +176,14 @@ def _pair_elements(before: list, after: list, needles: list[str]) -> dict[int, i
         fixed = [(p, v) for p, v in leaves if (p, v) not in probed]
         c = [j for j in changed if all(_fits(_at(before[j], p), v, needles) for p, v in probed)]
         agree = [j for j in c if all(_at(before[j], p) == v for p, v in fixed)]
-        cands[k] = agree or c
+        cands[k] = agree or (c if len(changed) == len(added) else [])
     pairs: dict[int, int] = {}
     while True:
-        new = {k: c[0] for k, c in cands.items() if k not in pairs and len(c) == 1}
+        claims: dict[int, int] = {}
+        for k, c in cands.items():
+            if k not in pairs and len(c) == 1:
+                claims[c[0]] = claims.get(c[0], 0) + 1
+        new = {k: c[0] for k, c in cands.items() if k not in pairs and len(c) == 1 and claims[c[0]] == 1}
         if not new:
             return pairs
         pairs.update(new)

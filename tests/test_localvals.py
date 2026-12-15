@@ -162,3 +162,24 @@ def test_drift_in_a_sibling_value_doesnt_block_pairing():
     plan = {"resource_changes": [change("aws_x.a", {"c": [{"image": "v1", "env": "live"}]},
                                         {"c": [{"image": "v2", "env": "SENT"}]})]}
     assert scan(plan, {"k": "SENT"}) == {"k": {"live": {"aws_x.a.c.0.env"}}}
+
+
+def test_a_new_element_never_takes_an_existing_elements_value():
+    plan = {"resource_changes": [change("aws_x.a", {"r": [{"name": "A", "v": "1"}]},
+                                        {"r": [{"name": "A", "v": "S1"}, {"name": "B", "v": "S2"}]})]}
+    unaligned = {}
+    assert scan(plan, {"a": "S1", "b": "S2"}, unaligned) == {"a": {"1": {"aws_x.a.r.0.v"}}}
+    assert unaligned == {"b": {"aws_x.a.r.1.v"}}
+
+    plan = {"resource_changes": [change("aws_x.a", {"args": ["--a=1"]}, {"args": ["--a=S1", "--a=S2"]})]}
+    unaligned = {}
+    assert scan(plan, {"a": "S1", "b": "S2"}, unaligned) == {}
+    assert unaligned == {"a": {"aws_x.a.args.0"}, "b": {"aws_x.a.args.1"}}
+
+
+def test_drift_fallback_is_off_when_an_element_is_added():
+    plan = {"resource_changes": [change("aws_x.a", {"r": [{"name": "A", "v": "1"}]},
+                                        {"r": [{"name": "A2", "v": "x"}, {"name": "B", "v": "S2"}]})]}
+    unaligned = {}
+    assert scan(plan, {"b": "S2"}, unaligned) == {}
+    assert unaligned == {"b": {"aws_x.a.r.1.v"}}
