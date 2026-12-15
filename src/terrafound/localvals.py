@@ -50,10 +50,11 @@ def _sentinel(p: Pending, i: int) -> Probe | None:
         s = (tag + "Zq" * n)[:n]
         return Probe(p, s, {"raw": s})
     if p.type == "random_id":
+        # The tag plus a two-byte probe number: unique for every probe at any byte_length >= 6.
         n = int(p.after.get("byte_length") or 0)
-        if n < 6:
+        if n < len(SENTINEL_TAG) + 2 or i >= 1 << 16:
             return None
-        raw = (tag.encode() + bytes(range(97, 97 + 26)) * 4)[:n]
+        raw = (SENTINEL_TAG + i.to_bytes(2, "big") + bytes(range(97, 97 + 26)) * 4)[:n]
         b64u = base64.urlsafe_b64encode(raw).decode().rstrip("=")
         return Probe(p, b64u, {
             "b64_url": b64u,
@@ -200,7 +201,8 @@ def recover(tf: Terraform, locals_: list[Pending], harvested_ids: dict[str, str]
             continue
         pr = _sentinel(p, i)
         if not pr:
-            out[p.address] = (None, "no sentinel form for this resource")
+            out[p.address] = (None, "too short to probe without ambiguity (or no probe form for this type); "
+                                    "pass its value with --ids")
             continue
         candidates.append(pr)
     # Sentinel values must never stay in state, even if the probe is interrupted.

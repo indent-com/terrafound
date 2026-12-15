@@ -120,3 +120,16 @@ def test_leftover_sentinels_are_dropped(tmp_path):
     tf.state_path.write_text(json.dumps(state))
     assert drop_leftover_sentinels(tf) == {"random_password.a"}
     assert tf.state_addresses() == {"random_password.b"}
+
+
+def test_short_random_id_probes_are_unique():
+    probes = [_sentinel(pending(f"random_id.k{i}", "random_id", {"byte_length": 6}), i) for i in range(300)]
+    forms = [pr.forms[f] for pr in probes for f in ("b64_url", "hex", "dec")]
+    assert len(set(forms)) == len(forms)
+    for pr in probes[:3]:
+        for form, s in pr.forms.items():
+            assert _to_import_id(pr, form, s) == pr.sentinel
+
+
+def test_random_id_below_six_bytes_has_no_probe():
+    assert _sentinel(pending("random_id.k", "random_id", {"byte_length": 5}), 0) is None
