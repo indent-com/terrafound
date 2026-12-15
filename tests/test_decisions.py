@@ -161,3 +161,10 @@ def test_replace_caused_by_an_unimported_dependency_says_so():
     d = by_kind(collect(p, {}, {}, {}), "replace")["module.network.aws_nat_gateway.nat[0]"]
     assert "`module.network.aws_eip.nat[0]`, not imported yet" in d.consequence
     assert "ignore_changes" not in " ".join(d.options)
+
+
+def test_safe_wording_says_what_was_and_wasnt_checked():
+    d = rotation(password_plan(ref("random_password.db.result", "random_password.db")),
+                 {"random_password.db": ("pw", "recovered from aws_ssm_parameter.db.value")}, {})
+    assert "recovered from aws_ssm_parameter.db.value" in d.consequence
+    assert "can't confirm they match" in d.consequence

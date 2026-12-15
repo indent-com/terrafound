@@ -58,7 +58,8 @@ ambiguous matches, and judging whether the final plan is safe.
    - `unrecoverable_local`, `unrecovered_value`: applying generates a new value; the item lists
      what uses it.
    - `credential_rotation`: an update to a password-type argument. `rotates` and `unknown` need
-     the user; `safe` ones are listed under "Checked and safe".
+     the user. `safe` ones are listed under "Checked": the value was recovered, but the live
+     credential itself can't be read, so mention them to the user too.
 
    Then work the other sections:
    - **Not imported, `ambiguous`**: terrafound found several matching objects and lists them.

@@ -164,6 +164,13 @@ def _collect(expr: object, out: set[str]) -> None:
             _collect(v, out)
 
 
+def _note(local: dict, config_key: str) -> str:
+    for a, (rid, note) in local.items():
+        if rid and A.parse(a).config_key == config_key:
+            return note
+    return "recovered"
+
+
 def credential_rotations(idx: PlanIndex, local: dict, variables: dict) -> list[Decision]:
     recovered_locals = {A.parse(a).config_key for a, (rid, _) in local.items() if rid}
     unrecovered_locals = {A.parse(a).config_key for a, (rid, _) in local.items() if not rid}
@@ -185,12 +192,17 @@ def credential_rotations(idx: PlanIndex, local: dict, variables: dict) -> list[D
             elif lost_vars:
                 verdict, why = "rotates", f"it comes from {', '.join(f'`var.{n}`' for n in sorted(lost_vars))}, whose value wasn't recovered"
             elif (randoms or found_vars) and randoms <= recovered_locals and root_vars <= found_vars and not module_var:
-                srcs = sorted(randoms) + [f"var.{n}" for n in sorted(found_vars)]
-                verdict, why = "safe", f"it comes from {', '.join(f'`{x}`' for x in srcs)}, whose current value terrafound recovered, so applying writes the same value back"
+                where = [f"`{r}` ({_note(local, r)})" for r in sorted(randoms)]
+                where += [f"`var.{n}` (read from {', '.join(f'`{w}`' for w in variables[n].get('from', [])[:3]) or 'a live resource'})"
+                          for n in sorted(found_vars)]
+                verdict, why = "safe", (
+                    f"it comes from {', '.join(where)}. Applying sends that value. The provider can't read the live "
+                    f"`{arg}` back, so terrafound can't confirm they match; they differ only if the credential was "
+                    "changed outside Terraform")
             else:
                 verdict, why = "unknown", "terrafound can't tell whether the configured value matches the live one"
             consequence = {
-                "safe": f"Applying updates `{arg}`, but {why}.",
+                "safe": f"Applying updates `{arg}` with the value terrafound recovered: {why}.",
                 "rotates": f"Applying sets `{arg}` to a different value and rotates the live credential; {why}.",
                 "unknown": f"Applying sends the configured `{arg}` to the API; {why}, and if they differ the live "
                            "credential rotates.",

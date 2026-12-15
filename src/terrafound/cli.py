@@ -45,7 +45,7 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
                    import_only=ns.import_only, workspace=ns.workspace)
 
     atexit.register(tf.cleanup)
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
         signal.signal(sig, lambda *_: sys.exit(130))
 
     aws = None

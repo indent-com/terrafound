@@ -106,7 +106,9 @@ def write(out_dir: Path, summary: dict, resolutions: dict[str, Resolution], loca
                 lines.append("")
     safe = [d for d in decisions if not d.open]
     if safe:
-        lines += ["## Checked and safe", ""]
+        lines += ["## Checked", "",
+                  "These updates send values terrafound recovered, so applying should leave the live credential as it "
+                  "is. Each line says where the value came from and what couldn't be checked.", ""]
         lines += [f"- `{d.address}`: {d.consequence}" for d in safe]
         lines.append("")
     if fp["replace"] or fp["delete"]:
