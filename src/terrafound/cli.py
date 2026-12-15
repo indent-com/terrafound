@@ -96,7 +96,6 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
     imported: dict[str, str] = {}
     rejected: dict[str, set[str]] = {}
     failures: dict[str, str] = {}
-    region_guesses: dict[str, tuple[str, str]] = {}
     attempted = 0
     idx: PlanIndex | None = None
 
@@ -132,7 +131,6 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
             others = Others(idx.raw.get("variables"), (idx.raw.get("configuration") or {}).get("provider_config"))
         in_state = tf.state_addresses()
         pending = idx.pending(in_state)
-        region_guesses.update({p.address: (p.region or "?", p.region_guess) for p in pending if p.region_guess})
         cfg_imports = {a: i for a, i in idx.config_imports().items()
                        if a not in in_state and i not in rejected.get(a, set())}
         if not pending and not cfg_imports:
@@ -214,6 +212,8 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
     summary = summarize(final)
     prior_outputs = old_outputs([Path(p) for p in ns.source or []])
     decisions = collect(final, local, var_report, var_sentinels, resolutions, local_refs, prior_outputs)
+    # Imports that worked found their object, so the region was right for them.
+    region_guesses = {a: r.region_guess for a, r in resolutions.items() if r.region_guess and a not in imported}
     md = write(out, summary, resolutions, local, imported, sources, ns.tf, var_report, decisions, tf.state_edits,
                blocked=findings, state_path=tf.state_path, notes=_notes(tf, region_guesses),
                outputs=output_rows(final, prior_outputs)[0])
@@ -282,16 +282,16 @@ def _patch_from_plan(tf: Terraform, plan: dict) -> int:
     return patch(tf, pendings, set(pendings)) if pendings else 0
 
 
-def _notes(tf: Terraform, region_guesses: dict[str, tuple[str, str]] | None = None) -> list[str]:
+def _notes(tf: Terraform, region_guesses: dict[str, str] | None = None) -> list[str]:
     out = []
     if region_guesses:
-        by_reason: dict[tuple[str, str], list[str]] = {}
-        for a, (region, why) in sorted(region_guesses.items()):
-            by_reason.setdefault((region, why), []).append(a)
-        for (region, why), addrs in sorted(by_reason.items()):
+        by_reason: dict[str, list[str]] = {}
+        for a, why in sorted(region_guesses.items()):
+            by_reason.setdefault(why, []).append(a)
+        for why, addrs in sorted(by_reason.items()):
             shown = ", ".join(f"`{a}`" for a in addrs[:10]) + (f" and {len(addrs) - 10} more" if len(addrs) > 10 else "")
-            out.append(f"Lookups and rules for {shown} assumed region `{region}`: {why}. If that provider uses "
-                       "another region, pass those IDs with `--ids`.")
+            out.append(f"Not imported, and the lookup or rule for {shown} used a guessed region ({why}). If that "
+                       "provider uses another region, pass those IDs with `--ids`.")
     if tf.had_lockfile:
         return out
     return out + ["The root module has no `.terraform.lock.hcl`, so `init` used the newest provider versions the "

@@ -114,7 +114,9 @@ def resolve(
     guessed = {p.address: p for p in pending if p.region_guess}
     for r in out:
         p = guessed.get(r.address)
-        if p and r.status not in (LOCAL_VALUE, NO_REMOTE, UNRECOVERABLE_S):
+        # Only resolutions that used the region: rules and lookups, not IDs from --ids or old files.
+        used = r.source == "rule" or r.source.startswith("lookup:") or (r.status == UNRESOLVED and aws is not None)
+        if p and used:
             r.region_guess = f"region {p.region} is a guess: {p.region_guess}"
     return out
 

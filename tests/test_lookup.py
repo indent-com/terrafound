@@ -223,3 +223,7 @@ def test_region_guess_is_recorded():
     assert "guess" not in res["aws_sqs_queue.b"].note
     assert res["aws_sqs_queue.a"].region_guess == ""
     assert "region_guess" in res["aws_sqs_queue.b"].to_json()
+    from terrafound.harvest import Harvested
+
+    h = {"aws_sqs_queue.b": Harvested("aws_sqs_queue.b", "https://q/b", "ids:ids.txt:1", True)}
+    assert resolve([ps["aws_sqs_queue.b"]], idx, h, None)[0].region_guess == ""
