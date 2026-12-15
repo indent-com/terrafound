@@ -45,7 +45,11 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
                    import_only=ns.import_only, workspace=ns.workspace)
 
     atexit.register(tf.cleanup)
-    for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+    sigs = [signal.SIGINT, signal.SIGTERM]
+    # Leave SIGHUP ignored when it already is (started with nohup), so the run survives the terminal.
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        sigs.append(signal.SIGHUP)
+    for sig in sigs:
         signal.signal(sig, lambda *_: sys.exit(130))
 
     aws = None
