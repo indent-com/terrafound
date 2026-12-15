@@ -40,3 +40,12 @@ def test_final_plan_patch_covers_every_update(tmp_path):
     attrs = tf.read_state()["resources"][0]["instances"][0]["attributes"]
     assert attrs["user_data_replace_on_change"] is True and attrs["tags"] == {"Name": "b", "env": "prod"}
     assert tf.state_edits["aws_instance.bastion"] == {"user_data_replace_on_change", "tags"}
+
+
+def test_records_in_the_old_address_format_still_match(tmp_path):
+    tf = Terraform(root=tmp_path, workdir=tmp_path / "out", binary="python3")
+    tf.state_path.write_text(json.dumps({"version": 4, "serial": 1, "lineage": "x", "resources": [
+        {"mode": "managed", "type": "random_id", "name": "k", "instances": [{"index_key": "café", "attributes": {}}]}]}))
+    (tf.workdir / "local_values.json").write_text(json.dumps({'random_id.k["caf\\u00e9"]': "from ids:ids.txt:1"}))
+    got = _remember_local_values(tf, tf.workdir, {}, {}, {})
+    assert got['random_id.k["café"]'][0]

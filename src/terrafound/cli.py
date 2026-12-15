@@ -240,6 +240,8 @@ def _remember_local_values(tf: Terraform, out: Path, local: dict, imported: dict
         if pa and pa.type in RECOVERABLE_LOCAL and a not in local and not sources.get(a, "").startswith("consumer"):
             record.setdefault(a, f"from {sources.get(a) or 'an earlier run'}")
     in_state = tf.state_addresses()
+    # Normalize, so records written with an older address format still match.
+    record = {str(pa) if (pa := A.try_parse(a)) else a: n for a, n in record.items()}
     record = {a: n for a, n in record.items() if a in in_state}
     path.write_text(json.dumps(record, indent=2, sort_keys=True))
     merged = dict(local)
