@@ -6,8 +6,55 @@ and a resource step, each with an optional instance key.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
+
+
+_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", '"': '\\"', "\\": "\\\\"}
+
+
+def quote_key(s: str) -> str:
+    """Quote an instance key the way Terraform prints addresses: HCL string syntax, so printable
+    non-ASCII stays as is and `${`/`%{` are escaped by doubling."""
+    out = ['"']
+    for i, ch in enumerate(s):
+        nxt = s[i + 1] if i + 1 < len(s) else ""
+        if ch in _ESCAPES:
+            out.append(_ESCAPES[ch])
+        elif ch in "$%" and nxt == "{":
+            out.append(ch * 2)
+        elif not ch.isprintable():
+            out.append(f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def unquote_key(q: str) -> str:
+    """Inverse of quote_key. Also accepts JSON-style escapes."""
+    assert q[0] == q[-1] == '"', q
+    s, out, i = q[1:-1], [], 0
+    simple = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f"}
+    while i < len(s):
+        ch = s[i]
+        if ch == "\\" and i + 1 < len(s):
+            e = s[i + 1]
+            if e in simple:
+                out.append(simple[e])
+                i += 2
+                continue
+            n = {"u": 4, "U": 8}.get(e)
+            if n:
+                out.append(chr(int(s[i + 2:i + 2 + n], 16)))
+                i += 2 + n
+                continue
+        if ch in "$%" and s[i + 1:i + 3] == ch + "{":
+            out.append(ch)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -20,7 +67,7 @@ class Step:
             return self.name
         if isinstance(self.key, int):
             return f"{self.name}[{self.key}]"
-        return f"{self.name}[{json.dumps(self.key)}]"
+        return f"{self.name}[{quote_key(self.key)}]"
 
 
 @dataclass(frozen=True)
@@ -68,7 +115,7 @@ def _read_key(s: str, i: int) -> tuple[object, int]:
             if s[j] == '"':
                 break
             j += 1
-        key = json.loads(s[i : j + 1])
+        key = unquote_key(s[i : j + 1])
         assert s[j + 1] == "]", s
         return key, j + 2
     j = s.index("]", i)

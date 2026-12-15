@@ -52,3 +52,27 @@ def test_sibling_keeps_modules():
 @pytest.mark.parametrize("s", ["", "aws_vpc", "aws_vpc.main extra", "aws_vpc.main[", "module.x", "aws_vpc.main[abc]"])
 def test_invalid(s):
     assert A.try_parse(s) is None
+
+
+@pytest.mark.parametrize("key,printed", [
+    ("café", '"café"'),
+    ("日本", '"日本"'),
+    ("a${x}", '"a$${x}"'),
+    ("100%{y}", '"100%%{y}"'),
+    ("tab\there", '"tab\\there"'),
+    ('q"uote', '"q\\"uote"'),
+    ("\x01", '"\\u0001"'),
+])
+def test_keys_render_like_terraform(key, printed):
+    s = f"terraform_data.k[{printed}]"
+    a = A.parse(s)
+    assert a.key == key
+    assert str(a) == s
+
+
+def test_state_addresses_match_terraform_for_non_ascii_keys():
+    from terrafound.tf import state_instances
+
+    st = {"resources": [{"mode": "managed", "type": "terraform_data", "name": "k",
+                         "instances": [{"index_key": "café"}, {"index_key": "a${x}"}]}]}
+    assert set(state_instances(st)) == {'terraform_data.k["café"]', 'terraform_data.k["a$${x}"]'}

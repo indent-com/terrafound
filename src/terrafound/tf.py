@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import log
+from .addr import quote_key
 
 OVERRIDE_FILE = "terrafound_override.tf"
 IMPORTS_FILE = "terrafound_imports.tf"
@@ -310,7 +311,7 @@ def render_index(k: object) -> str:
         return ""
     if isinstance(k, int):
         return f"[{k}]"
-    return f"[{json.dumps(k)}]"
+    return f"[{quote_key(k)}]"
 
 
 def state_instances(state: dict) -> dict[str, tuple[dict, dict]]:
