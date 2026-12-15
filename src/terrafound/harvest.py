@@ -151,3 +151,27 @@ def load_sources(paths: list[Path], ctx: Ctx) -> tuple[dict[str, Harvested], dic
                 continue
         ids.update(parse_log(text, p.name))
     return ids, attrs
+
+
+def old_outputs(paths: list[Path]) -> dict[str, dict]:
+    """Root output values from old state files or `show -json` plan files: name -> {value, sensitive}.
+    Later files win."""
+    out: dict[str, dict] = {}
+    for p in paths:
+        text = p.read_text(errors="replace")
+        if not text.lstrip().startswith("{"):
+            continue
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if "resources" in doc and "version" in doc:
+            outs = doc.get("outputs") or {}
+        else:
+            outs = ((doc.get("prior_state") or {}).get("values") or {}).get("outputs") or {}
+        for name, o in outs.items():
+            if isinstance(o, dict) and "value" in o:
+                out[name] = {"value": o["value"], "sensitive": bool(o.get("sensitive"))}
+    return out

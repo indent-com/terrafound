@@ -13,9 +13,9 @@ from . import __version__, log
 from . import addr as A
 from . import preflight
 from .commit import commit
-from .decisions import EXIT_DECISIONS, collect, plan_blocked
+from .decisions import outputs as output_rows, EXIT_DECISIONS, collect, plan_blocked
 from .hcl_locals import locals_index
-from .harvest import Harvested, load_sources, parse_overrides
+from .harvest import old_outputs, Harvested, load_sources, parse_overrides
 from .localvals import patch_inputs, drop_leftover_sentinels, is_sentinel, recover
 from .plan import PlanIndex
 from .report import summarize, write
@@ -204,9 +204,11 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
         log.warn("final plan failed; state is still written")
         return 1
     summary = summarize(final)
-    decisions = collect(final, local, var_report, var_sentinels, resolutions, local_refs)
+    prior_outputs = old_outputs([Path(p) for p in ns.source or []])
+    decisions = collect(final, local, var_report, var_sentinels, resolutions, local_refs, prior_outputs)
     md = write(out, summary, resolutions, local, imported, sources, ns.tf, var_report, decisions, tf.state_edits,
-               blocked=findings, state_path=tf.state_path, notes=_notes(tf))
+               blocked=findings, state_path=tf.state_path, notes=_notes(tf),
+               outputs=output_rows(final, prior_outputs)[0])
     fp = {k: len(v) for k, v in summary.items()}
     n_open = sum(d.open for d in decisions)
     log.info(f"done: {len(imported)} imported; final plan {fp['create']} create, {fp['update']} update, "

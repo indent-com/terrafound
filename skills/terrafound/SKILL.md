@@ -60,6 +60,8 @@ ambiguous matches, and judging whether the final plan is safe.
    - `credential_rotation`: an update to a password-type argument. `rotates` and `unknown` need
      the user. `safe` ones are listed under "Checked": the value was recovered, but the live
      credential itself can't be read, so mention them to the user too.
+   - `output_change`: a root output will differ from the old state (pass the old state with `--from`
+     to get this check), or is gone. Other workspaces may read it; find the cause before cut-over.
 
    Then work the other sections:
    - **Not imported, `ambiguous`**: terrafound found several matching objects and lists them.

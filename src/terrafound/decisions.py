@@ -4,6 +4,7 @@ EXIT_DECISIONS while any is open."""
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
@@ -300,12 +301,55 @@ def unconfirmed_matches(idx: PlanIndex, resolutions: dict) -> list[Decision]:
     return out
 
 
+def outputs(final: dict, old: dict[str, dict]) -> tuple[list[dict], list[Decision]]:
+    """Each root output's planned value, and decisions for outputs that differ from the old state or
+    are gone. Sensitive values are compared but never shown."""
+    rows: list[dict] = []
+    out: list[Decision] = []
+    changes = final.get("output_changes") or {}
+    for name in sorted(set(changes) | set(old)):
+        ch = changes.get(name)
+        if ch is None:
+            rows.append({"name": name, "status": "removed"})
+            out.append(Decision(
+                "output_change", f"output.{name}",
+                "The old state has this output, but the configuration no longer defines it. Workspaces that read "
+                "it through `terraform_remote_state` will fail.",
+                [], ["Confirm nothing reads it, or add the output back to the configuration."]))
+            continue
+        sensitive = bool(ch.get("after_sensitive")) or bool((old.get(name) or {}).get("sensitive"))
+        if ch.get("after_unknown"):
+            status = "unknown until apply"
+        elif ch.get("after") in (None, "", [], {}):
+            status = "empty"
+        else:
+            status = "known"
+        if name in old and status != "unknown until apply" and old[name]["value"] != ch.get("after"):
+            status = "differs from old state"
+            shown = "" if sensitive else f" (old `{_short(old[name]['value'])}`, now `{_short(ch.get('after'))}`)"
+            out.append(Decision(
+                "output_change", f"output.{name}",
+                f"After the first apply this output will differ from the old state{shown}. Workspaces that read it "
+                "through `terraform_remote_state` get the new value.",
+                [], ["Check which resource or variable it comes from; a wrong import or a missing variable value is "
+                     "the usual cause.", "If the new value is right, tell the owners of the workspaces that read it."],
+                {"sensitive": sensitive}))
+        rows.append({"name": name, "status": status, "sensitive": sensitive})
+    return rows, out
+
+
+def _short(v: object) -> str:
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    return s if len(s) <= 80 else s[:77] + "..."
+
+
 def collect(final: dict, local: dict, variables: dict, sentinels: dict[str, str],
-            resolutions: dict | None = None, locals_: dict | None = None) -> list[Decision]:
+            resolutions: dict | None = None, locals_: dict | None = None,
+            old_outputs: dict | None = None) -> list[Decision]:
     idx = PlanIndex.load(final, locals_=locals_)
     return (unconfirmed_matches(idx, resolutions or {}) + unrecoverable_local(idx)
             + unrecovered_values(idx, local, variables, sentinels) + credential_rotations(idx, local, variables)
-            + replacements(idx))
+            + replacements(idx) + outputs(final, old_outputs or {})[1])
 
 
 _BLOCK = re.compile(r'^(resource|data|module) "([^"]+)"(?: "([^"]+)")?')
