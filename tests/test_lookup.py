@@ -187,3 +187,37 @@ def test_acm_stays_ambiguous_without_evidence():
     assert sorted(l_acm(a, V(p.after), "us-east-1", p, acm_index({"arn": "arn:aws:cloudfront::1:distribution/D1"}))) \
         == ["arn:cert/1", "arn:cert/2"]
     assert sorted(l_acm(a, V(p.after), "us-east-1", p, acm_index(None))) == ["arn:cert/1", "arn:cert/2"]
+
+
+def test_region_guess_is_recorded():
+    raw = {
+        "configuration": {
+            "provider_config": {
+                "aws": {"name": "aws", "expressions": {"region": {"constant_value": "eu-west-1"}}},
+                "aws.west": {"name": "aws", "expressions": {"region": {"references": ["local.region"]}}},
+                "aws.env": {"name": "aws", "expressions": {}},
+            },
+            "root_module": {"resources": [
+                {"address": "aws_sqs_queue.a", "mode": "managed", "type": "aws_sqs_queue", "name": "a",
+                 "provider_config_key": "aws", "expressions": {}},
+                {"address": "aws_sqs_queue.b", "mode": "managed", "type": "aws_sqs_queue", "name": "b",
+                 "provider_config_key": "aws.west", "expressions": {}},
+                {"address": "aws_sqs_queue.c", "mode": "managed", "type": "aws_sqs_queue", "name": "c",
+                 "provider_config_key": "aws.env", "expressions": {}},
+            ]},
+        },
+        "resource_changes": [
+            {"address": f"aws_sqs_queue.{n}", "mode": "managed", "type": "aws_sqs_queue",
+             "provider_name": "registry.terraform.io/hashicorp/aws",
+             "change": {"actions": ["create"], "after": {"url": f"https://q/{n}"}, "after_unknown": {}}}
+            for n in "abc"
+        ],
+    }
+    idx = PlanIndex.load(raw, default_region="us-east-1")
+    ps = {p.address: p for p in idx.pending(set())}
+    assert (ps["aws_sqs_queue.a"].region, ps["aws_sqs_queue.a"].region_guess) == ("eu-west-1", "")
+    assert ps["aws_sqs_queue.b"].region == "us-east-1" and "local.region" in ps["aws_sqs_queue.b"].region_guess
+    assert ps["aws_sqs_queue.c"].region_guess == ""
+    res = {r.address: r for r in resolve(list(ps.values()), idx, {}, None)}
+    assert "region us-east-1 is a guess" in res["aws_sqs_queue.b"].note
+    assert "guess" not in res["aws_sqs_queue.a"].note

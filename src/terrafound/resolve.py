@@ -110,6 +110,11 @@ def resolve(
     scope = {p.address: scope_of(p) for p in pending}
     for r in out:
         r.scope = scope[r.address]
+    guessed = {p.address: p for p in pending if p.region_guess}
+    for r in out:
+        p = guessed.get(r.address)
+        if p and r.status not in (LOCAL_VALUE, NO_REMOTE, UNRECOVERABLE_S):
+            r.note = (r.note + "; " if r.note else "") + f"region {p.region} is a guess: {p.region_guess}"
     return out
 
 
