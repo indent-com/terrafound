@@ -39,6 +39,7 @@ class Probe:
     sentinel: str  # import id
     forms: dict[str, str] = field(default_factory=dict)  # form name -> string that appears in consumers
     found: dict[str, set[str]] = field(default_factory=dict)  # import id -> consumer addresses
+    unaligned: set[str] = field(default_factory=set)  # list/set positions that couldn't be matched
 
 
 def _sentinel(p: Pending, i: int) -> Probe | None:
@@ -143,11 +144,43 @@ def _at(x: object, path: tuple) -> object:
     return x
 
 
-def scan(plan: dict, needles: dict) -> dict:
+_UNALIGNED = object()
+
+
+def _match_element(before: list, after: list, k: int, needles: list[str]) -> int | None:
+    """Index of the element of `before` that corresponds to `after[k]`. Lists and sets look the
+    same in plan JSON, and a set can reorder when a value changes, so position isn't trusted.
+    A candidate must have changed (it isn't in `after`) and agree with `after[k]` on every value
+    that doesn't contain a probe. Only a single candidate is accepted."""
+    elem = after[k]
+    fixed = [(p, v) for p, v in _leaves(elem) if not (isinstance(v, str) and any(n in v for n in needles))]
+    cands = [j for j, b in enumerate(before)
+             if b not in after and all(_at(b, p) == v for p, v in fixed)]
+    return cands[0] if len(cands) == 1 else None
+
+
+def _live_at(before: object, after: object, path: tuple, needles: list[str]) -> object:
+    for k in path:
+        if isinstance(after, list):
+            if not isinstance(before, list) or not isinstance(k, int):
+                return None
+            j = _match_element(before, after, k, needles)
+            if j is None:
+                return _UNALIGNED
+            before, after = before[j], after[k]
+        else:
+            before = before.get(k) if isinstance(before, dict) else None
+            after = after.get(k) if isinstance(after, dict) else None
+    return before
+
+
+def scan(plan: dict, needles: dict, unaligned: dict | None = None) -> dict:
     """For each needle (key -> sentinel string), find resources already in state whose planned
     value contains the sentinel, and read the live value at the same position.
-    Returns key -> {value: {where, ...}}."""
+    Returns key -> {value: {where, ...}}. Places inside lists or sets where the matching live
+    element can't be told apart are added to `unaligned` (key -> {where, ...}) instead."""
     out: dict = {}
+    all_needles = list(needles.values())
     for rc in plan.get("resource_changes", []):
         ch = rc.get("change") or {}
         before, after = ch.get("before"), ch.get("after")
@@ -159,14 +192,18 @@ def scan(plan: dict, needles: dict) -> dict:
             for key, s in needles.items():
                 if s not in leaf:
                     continue
-                live = _at(before, path)
+                live = _live_at(before, after, path, all_needles)
+                where = f"{rc['address']}.{'.'.join(map(str, path))}"
+                if live is _UNALIGNED:
+                    if unaligned is not None:
+                        unaligned.setdefault(key, set()).add(where)
+                    continue
                 if not isinstance(live, str):
                     continue
                 pre, _, suf = leaf.partition(s)
                 if s in suf or not live.startswith(pre) or not live.endswith(suf) or len(live) < len(pre) + len(suf):
                     continue
                 val = live[len(pre): len(live) - len(suf)]
-                where = f"{rc['address']}.{'.'.join(map(str, path))}"
                 out.setdefault(key, {}).setdefault(val, set()).add(where)
     return out
 
@@ -224,12 +261,15 @@ def recover(tf: Terraform, locals_: list[Pending], harvested_ids: dict[str, str]
                 log.warn(f"probe plan failed: {e}")
                 plan = {}
             needles = {(i, form): s for i, pr in enumerate(probes) for form, s in pr.forms.items()}
-            for (i, form), hits in scan(plan, needles).items():
+            unaligned: dict = {}
+            for (i, form), hits in scan(plan, needles, unaligned).items():
                 pr = probes[i]
                 for val, where in hits.items():
                     rid = _to_import_id(pr, form, val)
                     if rid:
                         pr.found.setdefault(rid, set()).update(where)
+            for (i, _), where in unaligned.items():
+                probes[i].unaligned |= where
     finally:
         tf.remove_instances({pr.p.address for pr in candidates})
     final: dict[str, str] = {}
@@ -241,6 +281,10 @@ def recover(tf: Terraform, locals_: list[Pending], harvested_ids: dict[str, str]
             why[pr.p.address] = "recovered from " + ", ".join(sorted(where))
         elif len(pr.found) > 1:
             out[pr.p.address] = (None, f"consumers disagree on the value ({len(pr.found)} different values)")
+        elif pr.unaligned:
+            out[pr.p.address] = (None, "used inside a list or set where terrafound can't tell which live element "
+                                       f"matches ({', '.join(sorted(pr.unaligned)[:3])}); find the value there and "
+                                       "pass it with --ids")
         else:
             out[pr.p.address] = (None, "no readable consumer holds this value (write-only arguments such as RDS master_password can't be read back)")
     by_addr = {p.address: p for p in locals_}

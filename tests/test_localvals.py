@@ -133,3 +133,20 @@ def test_short_random_id_probes_are_unique():
 
 def test_random_id_below_six_bytes_has_no_probe():
     assert _sentinel(pending("random_id.k", "random_id", {"byte_length": 5}), 0) is None
+def test_set_element_is_matched_by_its_other_values_not_its_position():
+    before = {"env": [{"name": "A", "value": "x"}, {"name": "KEY", "value": "live-key"}]}
+    after = {"env": [{"name": "KEY", "value": "SENT"}, {"name": "A", "value": "x"}]}
+    plan = {"resource_changes": [change("aws_ecs_task_definition.app", before, after)]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"live-key": {"aws_ecs_task_definition.app.env.0.value"}}}
+
+
+def test_single_changed_string_in_a_set_is_recovered():
+    plan = {"resource_changes": [change("aws_x.a", {"args": ["--a", "--pw=live"]}, {"args": ["--pw=SENT", "--a"]})]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"live": {"aws_x.a.args.0"}}}
+
+
+def test_two_changed_elements_that_cant_be_told_apart_are_reported():
+    plan = {"resource_changes": [change("aws_x.a", {"args": ["p=one", "q=two"]}, {"args": ["p=SENT", "q=SENT"]})]}
+    unaligned = {}
+    assert scan(plan, {"k": "SENT"}, unaligned) == {}
+    assert unaligned == {"k": {"aws_x.a.args.0", "aws_x.a.args.1"}}

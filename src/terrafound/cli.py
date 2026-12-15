@@ -345,7 +345,8 @@ def _recover_vars(tf: Terraform, out: Path, sentinels: dict[str, str]) -> dict:
     from .localvals import scan
 
     plan = _plan(tf, out / "vars-probe.tfplan") or {}
-    hits = scan(plan, sentinels)
+    unaligned: dict = {}
+    hits = scan(plan, sentinels, unaligned)
     recovered: dict[str, str] = {}
     report: dict[str, dict] = {}
     for name in sorted(sentinels):
@@ -355,8 +356,14 @@ def _recover_vars(tf: Terraform, out: Path, sentinels: dict[str, str]) -> dict:
             recovered[name] = val
             report[name] = {"recovered": True, "from": sorted(where)}
         else:
-            report[name] = {"recovered": False, "note": "no readable resource holds this value" if not vals
-                            else f"resources disagree ({len(vals)} different values)"}
+            if vals:
+                note = f"resources disagree ({len(vals)} different values)"
+            elif name in unaligned:
+                note = ("used inside a list or set where terrafound can't tell which live element matches ("
+                        + ", ".join(sorted(unaligned[name])[:3]) + ")")
+            else:
+                note = "no readable resource holds this value"
+            report[name] = {"recovered": False, "note": note}
     if recovered:
         path = out / "recovered.tfvars.json"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
