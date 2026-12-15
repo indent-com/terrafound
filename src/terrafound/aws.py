@@ -187,7 +187,7 @@ def _matched_on(type_: str, v: V) -> str:
 
 def _weak_reason(type_: str, v: V) -> str:
     unknown_tags = any(isinstance(v.unknown.get(k), dict) and any(v.unknown[k].values()) for k in ("tags", "tags_all"))
-    if type_ in ("aws_instance", "aws_eip"):
+    if type_ == "aws_instance":
         return "tags only: " + _tags_txt(v) + (" (some tag values unknown)" if unknown_tags else "")
     if type_ == "aws_vpc" and not v["cidr_block"]:
         return "tags only: " + _tags_txt(v)
@@ -295,11 +295,45 @@ def l_nat(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [x["NatGatewayId"] for x in a.paginate("ec2", region, "describe_nat_gateways", "NatGateways", Filter=f)]
 
 
-def l_eip(a: Aws, v: V, region: str, p, idx) -> list[str]:
+def l_eip(a: Aws, v: V, region: str, p, idx) -> "Lookup | list[str]":
+    """By tags, which is weak on its own. An already-imported NAT gateway or EIP association whose
+    `allocation_id` refers to this EIP in the configuration is evidence: a tag match it uses is
+    accepted, and so is its allocation for an EIP without tags or instance keys."""
+    used = _allocations_in_use(p, idx)
     f = _tag_filters(v)
-    if not f:
-        return []
-    return [x["AllocationId"] for x in a.client("ec2", region).describe_addresses(Filters=f).get("Addresses", [])]
+    cands = sorted({x["AllocationId"] for x in a.client("ec2", region).describe_addresses(Filters=f).get("Addresses", [])}) if f else []
+    hit = [c for c in cands if c in used]
+    if len(hit) == 1:
+        return Lookup(hit, evidence=f"tags {_tags_txt(v)}, and in use by `{used[hit[0]]}`")
+    if cands:
+        return Lookup(cands, weak=True, evidence="tags only: " + _tags_txt(v))
+    if p.addr.key is None and len(used) == 1:
+        alloc, user = next(iter(used.items()))
+        return Lookup([alloc], evidence=f"the allocation `{user}` uses")
+    return []
+
+
+def _allocations_in_use(p: "Pending", idx: "PlanIndex") -> dict[str, str]:
+    """allocation ID -> address, for imported NAT gateways and EIP associations whose configured
+    `allocation_id` refers to this EIP."""
+    from .plan import _absolute, _collect_refs, _normalize
+
+    out: dict[str, str] = {}
+    for address, rc in sorted(idx.changes.items()):
+        if rc.get("type") not in ("aws_nat_gateway", "aws_eip_association"):
+            continue
+        before = (rc.get("change") or {}).get("before")
+        pa = A.try_parse(address)
+        if not isinstance(before, dict) or not isinstance(before.get("allocation_id"), str) or pa is None:
+            continue
+        cfg = idx.config_resources.get(pa.config_key) or {}
+        refs: set[str] = set()
+        _collect_refs(((cfg.get("expressions") or {}).get("allocation_id")) or {}, refs)
+        prefix = "".join(f"module.{m.name}." for m in pa.modules)
+        keys = {_absolute(prefix, r) for r in idx.through_locals(prefix, refs) if _normalize(r)}
+        if p.addr.config_key in keys:
+            out[before["allocation_id"]] = address
+    return out
 
 
 def l_eip_assoc(a: Aws, v: V, region: str, p, idx) -> list[str]:
