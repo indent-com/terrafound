@@ -538,10 +538,125 @@ def test_listener_rule_needs_listener_and_priority():
 
     api = FakeApi({"describe_rules": RULES_PAGE})
     assert l_listener_rule(api, V({"priority": 20}, {"listener_arn": True}), "us-east-1", None, None) == []
+    # Without a priority the conditions and actions are needed.
     assert l_listener_rule(api, V({"listener_arn": "arn:l/1"}, {"priority": True}), "us-east-1", None, None) == []
     assert api.calls == []
     gone = FakeApi({"describe_rules": client_error("ListenerNotFound", "DescribeRules")})
     assert l_listener_rule(gone, V({"listener_arn": "arn:listener/1", "priority": 20}), "us-east-1", None, None) == []
+
+
+TG_BLUE, TG_GREEN, TG_OTHER = "arn:tg/http-blue", "arn:tg/http-green", "arn:tg/other-stack"
+
+
+def host(*names):
+    return {"Field": "host-header", "Values": list(names), "HostHeaderConfig": {"Values": list(names)}}
+
+
+def colour(c):
+    return {"Field": "http-header", "HttpHeaderConfig": {"HttpHeaderName": "Colour", "Values": [c]}}
+
+
+def fwd(*tgs):
+    if len(tgs) == 1:
+        return {"Type": "forward", "Order": 1, "TargetGroupArn": tgs[0],
+                "ForwardConfig": {"TargetGroups": [{"TargetGroupArn": tgs[0], "Weight": 1}],
+                                  "TargetGroupStickinessConfig": {"Enabled": False}}}
+    return {"Type": "forward", "Order": 1, "ForwardConfig": {"TargetGroups": [
+        {"TargetGroupArn": t, "Weight": w} for t, w in tgs]}}
+
+
+def rule(arn, prio, conditions, *actions):
+    return {"RuleArn": arn, "Priority": str(prio), "IsDefault": False, "Conditions": conditions,
+            "Actions": list(actions)}
+
+
+# The staging rebuild: a weighted rule for the host, one per colour, and a rule owned by another stack
+# with the same host header that forwards elsewhere.
+STAGING_RULES = [
+    {"RuleArn": "arn:rule/default", "Priority": "default", "IsDefault": True, "Conditions": [], "Actions": []},
+    rule("arn:rule/weighted", 1, [host("app.example.com")], fwd((TG_BLUE, 100), (TG_GREEN, 0))),
+    rule("arn:rule/blue", 2, [host("app.example.com"), colour("blue")], fwd(TG_BLUE)),
+    rule("arn:rule/green", 3, [host("app.example.com"), colour("green")], fwd(TG_GREEN)),
+    rule("arn:rule/other", 110, [host("app.example.com")], fwd(TG_OTHER)),
+]
+
+
+def cond_host(*names):
+    return {"host_header": [{"values": list(names)}], "http_header": [], "path_pattern": [], "query_string": [],
+            "http_request_method": [], "source_ip": []}
+
+
+def cond_colour(c):
+    return {"host_header": [], "http_header": [{"http_header_name": "Colour", "values": [c]}], "path_pattern": [],
+            "query_string": [], "http_request_method": [], "source_ip": []}
+
+
+def unprioritised(conditions, actions, unknown=None):
+    return V({"listener_arn": "arn:listener/1", "condition": conditions, "action": actions},
+             {"priority": True, "arn": True, **(unknown or {})})
+
+
+def test_listener_rule_without_priority_matches_conditions_and_forward_target():
+    from terrafound.aws import l_listener_rule
+
+    api = FakeApi({"describe_rules": STAGING_RULES})
+    v = unprioritised([cond_host("App.Example.com"), cond_colour("blue")],
+                      [{"type": "forward", "target_group_arn": TG_BLUE, "forward": [], "redirect": []}])
+    got = l_listener_rule(api, v, "us-east-1", None, None)
+    assert got.candidates == ["arn:rule/blue"] and not got.weak
+    assert got.evidence == "listener ARN, conditions and actions (priority assigned by AWS)"
+
+
+def test_listener_rule_without_priority_tells_rules_with_the_same_host_apart_by_their_targets():
+    from terrafound.aws import l_listener_rule
+
+    api = FakeApi({"describe_rules": STAGING_RULES})
+    weighted = [{"type": "forward", "target_group_arn": None, "forward": [{
+        "target_group": [{"arn": TG_GREEN, "weight": 0}, {"arn": TG_BLUE, "weight": 100}],
+        "stickiness": [{"enabled": False, "duration": 1}]}]}]
+    got = l_listener_rule(api, unprioritised([cond_host("app.example.com")], weighted), "us-east-1", None, None)
+    assert got.candidates == ["arn:rule/weighted"]
+    # Same host as the other stack's rule (priority 110), but it forwards somewhere else.
+    single = [{"type": "forward", "target_group_arn": "arn:tg/mine", "forward": []}]
+    got = l_listener_rule(api, unprioritised([cond_host("app.example.com")], single), "us-east-1", None, None)
+    assert got.candidates == []
+
+
+def test_listener_rule_without_priority_two_identical_rules_are_ambiguous():
+    from terrafound.aws import l_listener_rule as lr
+
+    twice = STAGING_RULES + [rule("arn:rule/blue2", 4, [colour("blue"), host("app.example.com")], fwd(TG_BLUE))]
+    v = unprioritised([cond_host("app.example.com"), cond_colour("blue")],
+                      [{"type": "forward", "target_group_arn": TG_BLUE, "forward": []}])
+    got = lr(FakeApi({"describe_rules": twice}), v, "us-east-1", None, None)
+    assert got.candidates == ["arn:rule/blue", "arn:rule/blue2"]
+
+
+def test_listener_rule_without_priority_waits_for_target_groups_and_conditions():
+    from terrafound.aws import l_listener_rule
+
+    api = FakeApi({"describe_rules": STAGING_RULES})
+    act = [{"type": "forward", "target_group_arn": None, "forward": []}]
+    v = unprioritised([cond_host("app.example.com")], act, {"action": [{"target_group_arn": True}]})
+    assert l_listener_rule(api, v, "us-east-1", None, None) == []
+    v = unprioritised([cond_host(None)], [{"type": "forward", "target_group_arn": TG_BLUE}],
+                      {"condition": [{"host_header": [{"values": [True]}]}]})
+    assert l_listener_rule(api, v, "us-east-1", None, None) == []
+    assert api.calls == []
+
+
+def test_listener_rule_without_priority_compares_other_condition_kinds():
+    from terrafound.aws import l_listener_rule
+
+    live = [rule("arn:rule/q", 5, [{"Field": "path-pattern", "Values": ["/api/*"]},
+                                   {"Field": "query-string", "QueryStringConfig": {"Values": [{"Key": "v", "Value": "2"}]}}],
+                 {"Type": "fixed-response", "Order": 1})]
+    api = FakeApi({"describe_rules": live})
+    conds = [{"path_pattern": [{"values": ["/api/*"]}]}, {"query_string": [{"key": "v", "value": "2"}]}]
+    got = l_listener_rule(api, unprioritised(conds, [{"type": "fixed-response"}]), "us-east-1", None, None)
+    assert got.candidates == ["arn:rule/q"]
+    got = l_listener_rule(api, unprioritised(conds, [{"type": "redirect"}]), "us-east-1", None, None)
+    assert got.candidates == []
 
 
 def test_network_interface_private_ip_is_strong():

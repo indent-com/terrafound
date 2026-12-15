@@ -1015,18 +1015,136 @@ def l_task_definition(a: Aws, v: V, region: str, p: "Pending", idx: "PlanIndex")
 
 
 def l_listener_rule(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
-    # ELBv2 allows one rule per priority on a listener, so this is unique by construction.
     listener, prio = v["listener_arn"], v["priority"]
-    if not listener or not isinstance(prio, int):
+    if not listener:
         return []
+    if isinstance(prio, int):
+        rules = _listener_rules(a, region, listener)
+        if rules is None:
+            return []
+        # ELBv2 allows one rule per priority on a listener, so this is unique by construction.
+        hits = [r["RuleArn"] for r in rules if not r.get("IsDefault") and r.get("Priority") == str(prio)]
+        return Lookup(hits, evidence=f"listener ARN and priority {prio}")
+    if v.unknown.get("priority") is not True:
+        return []
+    # No priority in the config, so AWS assigned one. Match what the rule does instead: its conditions
+    # and where it forwards. Conditions alone aren't enough, since another rule on the listener (owned by
+    # another configuration) can match the same host and forward elsewhere.
+    want_cond, want_act = _rule_conditions(v), _rule_actions(v)
+    if want_cond is None or want_act is None:
+        return []
+    rules = _listener_rules(a, region, listener) or []
+    hits = [r["RuleArn"] for r in rules if not r.get("IsDefault")
+            and _live_conditions(r) == want_cond and _live_actions(r) == want_act]
+    return Lookup(sorted(hits), evidence="listener ARN, conditions and actions (priority assigned by AWS)")
+
+
+def _listener_rules(a: Aws, region: str, listener: str) -> list[dict] | None:
     try:
-        rules = a.paginate("elbv2", region, "describe_rules", "Rules", ListenerArn=listener)
+        return a.paginate("elbv2", region, "describe_rules", "Rules", ListenerArn=listener)
     except ClientError as e:
         if _code(e) == "ListenerNotFound":
-            return []
+            return None
         raise
-    hits = [r["RuleArn"] for r in rules if not r.get("IsDefault") and r.get("Priority") == str(prio)]
-    return Lookup(hits, evidence=f"listener ARN and priority {prio}")
+
+
+def _any_unknown(u: object) -> bool:
+    if u is True:
+        return True
+    if isinstance(u, dict):
+        return any(_any_unknown(x) for x in u.values())
+    if isinstance(u, list):
+        return any(_any_unknown(x) for x in u)
+    return False
+
+
+def _strs(xs: object, lower: bool = False) -> tuple:
+    return tuple(sorted({(x.lower() if lower else x) for x in xs or [] if isinstance(x, str)}))
+
+
+# Condition block -> ELBv2 field. Host names and header names are case-insensitive.
+_CONDITIONS = {"host_header": "host-header", "http_header": "http-header", "http_request_method": "http-request-method",
+               "path_pattern": "path-pattern", "query_string": "query-string", "source_ip": "source-ip"}
+
+
+def _rule_conditions(v: V) -> list | None:
+    """The configured conditions in a form comparable with _live_conditions, or None when one isn't known
+    or isn't a kind this compares."""
+    conds = v.values.get("condition")
+    if not isinstance(conds, list) or not conds or _any_unknown(v.unknown.get("condition")):
+        return None
+    out = []
+    for c in conds:
+        if not isinstance(c, dict):
+            return None
+        set_ = [k for k, val in c.items() if val not in (None, [], {})]
+        if len(set_) != 1 or set_[0] not in _CONDITIONS:
+            return None
+        kind = set_[0]
+        blocks = c[kind]
+        if kind == "query_string":
+            out.append(("query-string", tuple(sorted((q.get("key") or "", q.get("value") or "") for q in blocks))))
+            continue
+        b = blocks[0] if isinstance(blocks, list) and blocks and isinstance(blocks[0], dict) else {}
+        lower = kind == "host_header"
+        key = (_CONDITIONS[kind], _strs(b.get("values"), lower), _strs(b.get("regex_values"), lower))
+        if kind == "http_header":
+            key += ((b.get("http_header_name") or "").lower(),)
+        out.append(key)
+    return sorted(out)
+
+
+def _live_conditions(rule: dict) -> list:
+    out = []
+    for c in rule.get("Conditions") or []:
+        field_ = c.get("Field")
+        if field_ == "query-string":
+            vals = (c.get("QueryStringConfig") or {}).get("Values") or []
+            out.append(("query-string", tuple(sorted((q.get("Key") or "", q.get("Value") or "") for q in vals))))
+            continue
+        cfg = c.get({"host-header": "HostHeaderConfig", "http-header": "HttpHeaderConfig",
+                     "http-request-method": "HttpRequestMethodConfig", "path-pattern": "PathPatternConfig",
+                     "source-ip": "SourceIpConfig"}.get(field_, ""), {}) or {}
+        lower = field_ == "host-header"
+        # Rules created through the old API carry only the top-level Values.
+        key = (field_, _strs(cfg.get("Values") or c.get("Values"), lower), _strs(cfg.get("RegexValues"), lower))
+        if field_ == "http-header":
+            key += ((cfg.get("HttpHeaderName") or "").lower(),)
+        out.append(key)
+    return sorted(out)
+
+
+def _rule_actions(v: V) -> list | None:
+    """Each action's type, and for a forward action the target groups it sends to (from target_group_arn
+    or a forward block). None when a target group isn't known yet."""
+    acts = v.values.get("action")
+    if not isinstance(acts, list) or not acts or _any_unknown(v.unknown.get("action")):
+        return None
+    out = []
+    for act in acts:
+        if not isinstance(act, dict) or not isinstance(act.get("type"), str):
+            return None
+        if act["type"] != "forward":
+            out.append((act["type"], ()))
+            continue
+        fwd = act.get("forward")
+        tgs = (fwd[0].get("target_group") if isinstance(fwd, list) and fwd and isinstance(fwd[0], dict) else None) or []
+        arns = _strs([t.get("arn") for t in tgs if isinstance(t, dict)]) or _strs([act.get("target_group_arn")])
+        if not arns:
+            return None
+        out.append(("forward", arns))
+    return sorted(out)
+
+
+def _live_actions(rule: dict) -> list:
+    out = []
+    for act in rule.get("Actions") or []:
+        if act.get("Type") != "forward":
+            out.append((act.get("Type"), ()))
+            continue
+        tgs = (act.get("ForwardConfig") or {}).get("TargetGroups") or []
+        out.append(("forward", _strs([t.get("TargetGroupArn") for t in tgs]) or _strs([act.get("TargetGroupArn")])))
+    return sorted(out)
 
 
 def l_network_interface(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
