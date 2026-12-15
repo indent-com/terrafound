@@ -698,10 +698,10 @@ def l_lb(a: Aws, v: V, region: str, p, idx) -> list[str]:
     return [x["LoadBalancerArn"] for x in res.get("LoadBalancers", [])]
 
 
-def l_tg(a: Aws, v: V, region: str, p, idx) -> list[str]:
+def l_tg(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
     name = v["name"]
     if not name:
-        return []
+        return _tg_prefix(a, v, region)
     try:
         res = a.client("elbv2", region).describe_target_groups(Names=[name])
     except ClientError:
@@ -950,6 +950,158 @@ def l_iam_policy_prefix(a: Aws, v: V, region: str, p, idx):
         t["Key"]: t["Value"] for t in a.paginate("iam", region, "list_policy_tags", "Tags", PolicyArn=arn)})
 
 
+def _narrow(ids: list[str], checks: list[tuple[str, Callable[[str], bool], bool]]) -> tuple[list[str], list[str]]:
+    """Apply each (label, keep, strict) check to `ids`. A strict check is a ForceNew argument: an object
+    that differs would be replaced, so it isn't the one to import. A loose one is skipped when it would
+    leave nothing, since the live value may have drifted from the config."""
+    used: list[str] = []
+    for what, keep, strict in checks:
+        kept = [i for i in ids if keep(i)]
+        if strict or (kept and len(kept) < len(ids)):
+            ids, used = kept, used + [what]
+    return ids, used
+
+
+def _label(prefix: str, used: list[str]) -> str:
+    parts = [f"name_prefix {prefix}", *used]
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _no_prefix(v: V) -> str | None:
+    """The configured name_prefix, or None when `name` is set or the prefix isn't known."""
+    prefix = v["name_prefix"]
+    return None if v["name"] or not isinstance(prefix, str) else prefix
+
+
+def l_db_subnet_group_prefix(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    """A DB subnet group configured with `name_prefix`. With `name`, the rule has the import ID."""
+    prefix = _no_prefix(v)
+    if prefix is None:
+        return []
+    name = _prefixed(prefix)
+    groups = {g["DBSubnetGroupName"]: g for g in a.paginate("rds", region, "describe_db_subnet_groups", "DBSubnetGroups")
+              if name.fullmatch(g.get("DBSubnetGroupName", ""))}
+    checks = []
+    if v["subnet_ids"] and True not in (v.unknown.get("subnet_ids") or []):
+        want = set(v["subnet_ids"])
+        checks.append(("subnet IDs", lambda n: {s.get("SubnetIdentifier") for s in groups[n].get("Subnets") or []} == want,
+                       False))
+    ids, used = _narrow(sorted(groups), checks)
+    return _prefix_match(v, _label(prefix, used), ids, lambda n: {
+        t["Key"]: t["Value"] for t in a.client("rds", region).list_tags_for_resource(
+            ResourceName=groups[n]["DBSubnetGroupArn"]).get("TagList", [])})
+
+
+def l_iam_role_prefix(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    """A role configured with `name_prefix`. With `name`, the rule has the import ID."""
+    prefix = _no_prefix(v)
+    if prefix is None or v.unknown.get("path") is True:
+        return []
+    path = v["path"] or "/"
+    name = _prefixed(prefix)
+    roles = a.paginate("iam", region, "list_roles", "Roles", PathPrefix=path)
+    names = sorted(x["RoleName"] for x in roles if x.get("Path") == path and name.fullmatch(x.get("RoleName", "")))
+    label = f"name_prefix {prefix}" + (f" and path {path}" if path != "/" else "")
+    return _prefix_match(v, label, names, lambda n: {
+        t["Key"]: t["Value"] for t in a.paginate("iam", region, "list_role_tags", "Tags", RoleName=n)})
+
+
+def l_launch_template(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    """The import ID is the template ID. Names are unique in a Region, so a known name is enough; a
+    name_prefix goes through _prefix_match. Neither found leaves the tag lookup to try."""
+    if v["name"]:
+        try:
+            res = a.paginate("ec2", region, "describe_launch_templates", "LaunchTemplates",
+                             LaunchTemplateNames=[v["name"]])
+        except ClientError as e:
+            if _code(e).startswith("InvalidLaunchTemplateName"):
+                return []
+            raise
+        return Lookup([x["LaunchTemplateId"] for x in res], evidence="launch template name") if res else []
+    prefix = _no_prefix(v)
+    if prefix is None:
+        return []
+    name = _prefixed(prefix)
+    lts = {x["LaunchTemplateId"]: x for x in a.paginate(
+        "ec2", region, "describe_launch_templates", "LaunchTemplates",
+        Filters=[_f("launch-template-name", prefix + "*")]) if name.fullmatch(x.get("LaunchTemplateName", ""))}
+    if not lts:
+        return []
+    return _prefix_match(v, f"name_prefix {prefix}", sorted(lts),
+                         lambda i: {t["Key"]: t["Value"] for t in lts[i].get("Tags") or []})
+
+
+def _asg_tags(v: V) -> V:
+    """An autoscaling group sets its tags in `tag` blocks, and the provider's default_tags don't reach
+    them. Turn the blocks into the `tags` map _prefix_match reads."""
+    blocks, unknown = v.values.get("tag"), v.unknown.get("tag")
+    if unknown is True or not isinstance(blocks, list):
+        return V({})
+    tags: dict[str, str] = {}
+    partial: dict[str, bool] = {}
+    for i, b in enumerate(blocks):
+        u = unknown[i] if isinstance(unknown, list) and i < len(unknown) and isinstance(unknown[i], dict) else {}
+        if not isinstance(b, dict) or u.get("key") or not isinstance(b.get("key"), str):
+            partial["?"] = True
+        elif u.get("value") or not isinstance(b.get("value"), str):
+            partial[b["key"]] = True
+        else:
+            tags[b["key"]] = b["value"]
+    return V({"tags": tags}, {"tags": partial})
+
+
+def l_asg_prefix(a: Aws, v: V, region: str, p, idx) -> Lookup | list[str]:
+    """An autoscaling group configured with `name_prefix`. With `name`, the rule has the import ID."""
+    prefix = _no_prefix(v)
+    if prefix is None:
+        return []
+    name = _prefixed(prefix)
+    groups = {g["AutoScalingGroupName"]: g for g in a.paginate(
+        "autoscaling", region, "describe_auto_scaling_groups", "AutoScalingGroups")
+        if name.fullmatch(g.get("AutoScalingGroupName", ""))}
+    checks = []
+    lt = _block(v, "launch_template")["id"]
+    if lt:
+        def uses(n: str) -> bool:
+            g = groups[n]
+            spec = g.get("LaunchTemplate") or ((g.get("MixedInstancesPolicy") or {}).get("LaunchTemplate") or {}).get(
+                "LaunchTemplateSpecification") or {}
+            return spec.get("LaunchTemplateId") == lt
+        checks.append((f"launch template {lt}", uses, False))
+    ids, used = _narrow(sorted(groups), checks)
+    return _prefix_match(_asg_tags(v), _label(prefix, used), ids,
+                         lambda n: {t["Key"]: t["Value"] for t in groups[n].get("Tags") or []})
+
+
+def _tg_prefix(a: Aws, v: V, region: str) -> Lookup | list[str]:
+    """A target group configured with `name_prefix`. The provider caps the prefix at 6 characters
+    (32 minus the 26-character suffix) and rejects a longer one, so the name is never truncated.
+    A short prefix such as `http-` fits many groups, so VPC, port, protocol and target type narrow
+    them: all four force a replace, so a group that differs in one isn't the one to import."""
+    prefix = _no_prefix(v)
+    if prefix is None:
+        return []
+    name = _prefixed(prefix)
+    tgs = {t["TargetGroupArn"]: t for t in a.paginate("elbv2", region, "describe_target_groups", "TargetGroups")
+           if name.fullmatch(t.get("TargetGroupName", ""))}
+    checks = []
+    for arg, key, what in (("vpc_id", "VpcId", "VPC ID"), ("port", "Port", "port"), ("protocol", "Protocol", "protocol"),
+                           ("target_type", "TargetType", "target type")):
+        want = v[arg]
+        if want is not None:
+            checks.append((what if arg == "vpc_id" else f"{what} {want}",
+                           lambda t, key=key, want=want: tgs[t].get(key) == want, True))
+    ids, used = _narrow(sorted(tgs), checks)
+    if not ids:
+        return []
+
+    def tags(arn: str) -> dict:
+        desc = a.client("elbv2", region).describe_tags(ResourceArns=[arn]).get("TagDescriptions") or [{}]
+        return {t["Key"]: t["Value"] for t in desc[0].get("Tags") or []}
+
+    return _prefix_match(v, _label(prefix, used), ids, tags)
+
+
 def _task_def(a: Aws, region: str, ref: str) -> dict | None:
     """`ref` is a family (its latest ACTIVE revision), family:revision, or an ARN."""
     try:
@@ -1165,6 +1317,10 @@ LOOKUPS: dict[str, Callable] = {
     "aws_service_discovery_private_dns_namespace": l_private_dns_ns,
     "aws_s3_bucket": l_s3_bucket_prefix,
     "aws_iam_policy": l_iam_policy_prefix,
+    "aws_iam_role": l_iam_role_prefix,
+    "aws_db_subnet_group": l_db_subnet_group_prefix,
+    "aws_launch_template": l_launch_template,
+    "aws_autoscaling_group": l_asg_prefix,
     "aws_ecs_task_definition": l_task_definition,
     "aws_lb_listener_rule": l_listener_rule,
     "aws_alb_listener_rule": l_listener_rule,

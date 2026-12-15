@@ -19,7 +19,8 @@ class FakeAws:
     default_region = "us-east-1"
 
     def __init__(self, buckets=(), bucket_tags=None, locations=None, policies=(), policy_tags=None,
-                 new_api=True, tagging_error=None):
+                 new_api=True, tagging_error=None, pages=None, tags=None):
+        self.pages, self.tags = pages or {}, tags or {}  # op -> fn(kw) -> list; ARN or name -> tags
         self.buckets, self.bucket_tags, self.locations = list(buckets), bucket_tags or {}, locations or {}
         self.policies, self.policy_tags = list(policies), policy_tags or {}
         self.tagging_error = tagging_error
@@ -43,7 +44,19 @@ class FakeAws:
             return [x for x in self.policies if x["Path"].startswith(kw["PathPrefix"])]
         if op == "list_policy_tags":
             return [{"Key": k, "Value": val} for k, val in self.policy_tags.get(kw["PolicyArn"], {}).items()]
+        if op == "list_role_tags":
+            return _tag_list(self.tags.get(kw["RoleName"], {}))
+        if op in self.pages:
+            return self.pages[op](kw)
         raise AssertionError(op)
+
+    def list_tags_for_resource(self, ResourceName):
+        self.calls.append(("list_tags_for_resource", ResourceName))
+        return {"TagList": _tag_list(self.tags.get(ResourceName, {}))}
+
+    def describe_tags(self, ResourceArns):
+        self.calls.append(("describe_tags", ResourceArns))
+        return {"TagDescriptions": [{"ResourceArn": a, "Tags": _tag_list(self.tags.get(a, {}))} for a in ResourceArns]}
 
     def get_bucket_location(self, Bucket):
         self.calls.append(("get_bucket_location", Bucket))
@@ -55,6 +68,10 @@ class FakeAws:
         if Bucket not in self.bucket_tags:
             raise ClientError({"Error": {"Code": "NoSuchTagSet", "Message": "no tags"}}, "GetBucketTagging")
         return {"TagSet": [{"Key": k, "Value": val} for k, val in self.bucket_tags[Bucket].items()]}
+
+
+def _tag_list(tags):
+    return [{"Key": k, "Value": val} for k, val in tags.items()]
 
 
 def bucket(name, region="us-east-1"):
@@ -236,3 +253,165 @@ def test_named_policy_is_left_to_the_rule():
     assert l_iam_policy_prefix(aws, V({"name": "app", "name_prefix": "app-"}), "us-east-1", None, None) == []
     assert l_iam_policy_prefix(aws, V({"name_prefix": "app-"}, {"path": True}), "us-east-1", None, None) == []
     assert aws.calls == []
+
+
+# Names from the staging rebuild that found these gaps: v5 of the provider made the suffix from a
+# timestamp and a counter, which is still 26 hex digits.
+OLD = "20210621085413793200000003"
+SN = "arn:aws:rds:us-east-1:111122223333:subgrp:"
+
+
+def subnet_group(name, subnets=("subnet-a", "subnet-b")):
+    return {"DBSubnetGroupName": name, "DBSubnetGroupArn": SN + name,
+            "Subnets": [{"SubnetIdentifier": s} for s in subnets]}
+
+
+def lister(items):
+    return lambda kw: list(items)
+
+
+def prefixed(type_, prefix, **after):
+    return pending(type_, {"name_prefix": prefix, **after}, {"name": True, "id": True, "arn": True})
+
+
+def test_db_subnet_group_prefix_with_tags_resolves_to_its_name():
+    mine, other = "staging-core-" + OLD, "staging-core-" + HEX
+    aws = FakeAws(pages={"describe_db_subnet_groups": lister([subnet_group(mine), subnet_group(other),
+                                                              subnet_group("staging-core-db")])},
+                  tags={SN + mine: TAGS, SN + other: {"env": "dev"}})
+    r = one(prefixed("aws_db_subnet_group", "staging-core-", tags=TAGS, tags_all=TAGS), aws)
+    assert (r.status, r.id) == (RESOLVED, mine)
+    assert r.note == "matched on name_prefix staging-core- and tags Name=logs, env=prod"
+
+
+def test_db_subnet_group_subnets_narrow_but_dont_make_it_strong():
+    mine, other = "staging-core-" + OLD, "staging-core-" + HEX
+    groups = [subnet_group(mine), subnet_group(other, ("subnet-c",))]
+    aws = FakeAws(pages={"describe_db_subnet_groups": lister(groups)})
+    r = one(prefixed("aws_db_subnet_group", "staging-core-", subnet_ids=["subnet-b", "subnet-a"]), aws)
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, [mine])
+    assert r.note == "matched on name_prefix staging-core- and subnet IDs only (no known tags)"
+    # Subnets that match no group are skipped rather than ruling every group out.
+    r = one(prefixed("aws_db_subnet_group", "staging-core-", subnet_ids=["subnet-z"]), aws)
+    assert r.status == AMBIGUOUS and r.candidates == sorted([mine, other])
+
+
+def test_iam_role_prefix():
+    roles = [{"RoleName": "staging-core-webserver-" + OLD, "Path": "/"},
+             {"RoleName": "staging-core-webserver-" + HEX, "Path": "/"},
+             {"RoleName": "staging-core-webserver-" + OLD, "Path": "/svc/"},
+             {"RoleName": "staging-core-webserver", "Path": "/"}]
+    aws = FakeAws(pages={"list_roles": lambda kw: [x for x in roles if x["Path"].startswith(kw["PathPrefix"])]},
+                  tags={"staging-core-webserver-" + OLD: TAGS})
+    r = one(prefixed("aws_iam_role", "staging-core-webserver-", path="/", tags=TAGS), aws)
+    assert (r.status, r.id) == (RESOLVED, "staging-core-webserver-" + OLD)
+    r = one(prefixed("aws_iam_role", "staging-core-webserver-", path="/svc/"), aws)
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, ["staging-core-webserver-" + OLD])
+    assert r.note == "matched on name_prefix staging-core-webserver- and path /svc/ only (no known tags)"
+
+
+def test_named_role_is_left_to_the_rule():
+    aws = FakeAws()
+    r = one(pending("aws_iam_role", {"name": "web"}, {"name_prefix": True}), aws)
+    assert (r.status, r.id, r.source) == (RESOLVED, "web", "rule")
+    assert aws.calls == []
+
+
+def lt(name, id_, tags=None):
+    return {"LaunchTemplateName": name, "LaunchTemplateId": id_, "Tags": _tag_list(tags or {})}
+
+
+def test_launch_template_prefix_resolves_to_its_id():
+    prefix = "staging-blue-core-webserver-"
+    lts = [lt(prefix + OLD, "lt-0blue", TAGS), lt(prefix + HEX, "lt-0old"), lt(prefix + "x", "lt-0x", TAGS)]
+    aws = FakeAws(pages={"describe_launch_templates": lister(lts)})
+    r = one(prefixed("aws_launch_template", prefix, tags=TAGS), aws)
+    assert (r.status, r.id) == (RESOLVED, "lt-0blue")
+    assert ("describe_launch_templates", {"Filters": [{"Name": "launch-template-name", "Values": [prefix + "*"]}]}) \
+        in aws.calls
+
+
+def test_launch_template_name_is_unique_in_a_region():
+    aws = FakeAws(pages={"describe_launch_templates": lambda kw: [lt("web", "lt-0web")]
+                         if kw.get("LaunchTemplateNames") == ["web"] else []})
+    r = one(pending("aws_launch_template", {"name": "web"}, {"id": True, "name_prefix": True}), aws)
+    assert (r.status, r.id, r.note) == (RESOLVED, "lt-0web", "matched on launch template name")
+
+
+def test_missing_launch_template_falls_back_to_tags():
+    def missing(kw):
+        raise ClientError({"Error": {"Code": "InvalidLaunchTemplateName.NotFoundException", "Message": "x"}},
+                          "DescribeLaunchTemplates")
+
+    aws = FakeAws(pages={"describe_launch_templates": missing})
+    aws.by_tags = lambda type_, v, region: ["lt-0tagged"]
+    r = one(pending("aws_launch_template", {"name": "web", "tags_all": TAGS}, {"id": True}), aws)
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, ["lt-0tagged"])
+
+
+def asg(name, lt_id="lt-0blue", tags=None):
+    return {"AutoScalingGroupName": name, "LaunchTemplate": {"LaunchTemplateId": lt_id},
+            "Tags": [{"Key": k, "Value": val, "PropagateAtLaunch": True} for k, val in (tags or {}).items()]}
+
+
+def test_asg_prefix_matches_on_its_tag_blocks():
+    prefix = "staging-blue-core-webserver-"
+    groups = [asg(prefix + OLD, tags={"Colour": "blue", "env": "staging"}),
+              asg(prefix + HEX, tags={"Colour": "green", "env": "staging"})]
+    aws = FakeAws(pages={"describe_auto_scaling_groups": lister(groups)})
+    tag = [{"key": "Colour", "value": "blue", "propagate_at_launch": True},
+           {"key": "env", "value": "staging", "propagate_at_launch": True}]
+    r = one(prefixed("aws_autoscaling_group", prefix, tag=tag), aws)
+    assert (r.status, r.id) == (RESOLVED, prefix + OLD)
+    assert r.note == "matched on name_prefix staging-blue-core-webserver- and tags Colour=blue, env=staging"
+    # A tag whose value is unknown leaves the match weak.
+    p = prefixed("aws_autoscaling_group", prefix, tag=[tag[0], {"key": "env", "value": None}])
+    p.after_unknown["tag"] = [{}, {"value": True}]
+    r = one(p, aws)
+    assert r.status == NEEDS_CONFIRMATION and r.candidates == [prefix + OLD]
+
+
+def test_asg_launch_template_narrows():
+    prefix = "staging-blue-core-webserver-"
+    groups = [asg(prefix + OLD, "lt-0blue"), asg(prefix + HEX, "lt-0green")]
+    aws = FakeAws(pages={"describe_auto_scaling_groups": lister(groups)})
+    r = one(prefixed("aws_autoscaling_group", prefix, launch_template=[{"id": "lt-0green", "version": "$Latest"}]), aws)
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, [prefix + HEX])
+    assert r.note == f"matched on name_prefix {prefix} and launch template lt-0green only (no known tags)"
+
+
+TG = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/"
+
+
+def tg(name, port=80, protocol="HTTP", vpc="vpc-1"):
+    return {"TargetGroupName": name, "TargetGroupArn": f"{TG}{name}/{abs(hash((name, port))) % 10**8}",
+            "Port": port, "Protocol": protocol, "VpcId": vpc, "TargetType": "instance"}
+
+
+def test_target_group_prefix_narrows_on_vpc_port_and_protocol():
+    mine = tg("http-" + OLD)
+    groups = [mine, tg("http-" + HEX, port=8080), tg("http-" + HEX[::-1], vpc="vpc-2"),
+              tg("https-" + OLD, 443, "HTTPS"), tg("http-app")]
+    aws = FakeAws(pages={"describe_target_groups": lister(groups)})
+    r = one(prefixed("aws_lb_target_group", "http-", port=80, protocol="HTTP", vpc_id="vpc-1"), aws)
+    assert (r.status, r.candidates) == (NEEDS_CONFIRMATION, [mine["TargetGroupArn"]])
+    assert r.note == "matched on name_prefix http-, VPC ID, port 80 and protocol HTTP only (no known tags)"
+
+
+def test_target_group_prefix_with_tags_resolves():
+    blue, green = tg("http-" + OLD), tg("http-" + HEX)
+    aws = FakeAws(pages={"describe_target_groups": lister([blue, green])},
+                  tags={blue["TargetGroupArn"]: {**TAGS, "Colour": "blue"}, green["TargetGroupArn"]: TAGS})
+    r = one(prefixed("aws_lb_target_group", "http-", port=80, tags={"Colour": "blue"},
+                     tags_all={**TAGS, "Colour": "blue"}), aws)
+    assert (r.status, r.id) == (RESOLVED, blue["TargetGroupArn"])
+    # The default tags alone fit both.
+    r = one(prefixed("aws_lb_target_group", "http-", port=80, tags_all=TAGS), aws)
+    assert r.status == AMBIGUOUS and len(r.candidates) == 2
+
+
+def test_target_group_that_differs_in_a_forcenew_argument_is_not_a_candidate():
+    aws = FakeAws(pages={"describe_target_groups": lister([tg("http-" + OLD, port=8080)])})
+    aws.by_tags = lambda type_, v, region: []
+    r = one(prefixed("aws_lb_target_group", "http-", port=80), aws)
+    assert r.status == UNRESOLVED
