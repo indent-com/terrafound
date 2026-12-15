@@ -156,9 +156,10 @@ def write(out_dir: Path, summary: dict, resolutions: dict[str, Resolution], loca
         lines.append("")
     if state_edits:
         lines += ["## Set in state by terrafound", "",
-                  "`import` can't read these arguments back, so terrafound set them in state to the configured value. "
-                  "They exist only in state (or, for `tags`, the live `tags_all` already matched), so nothing in the "
-                  "cloud changes.", ""]
+                  "`import` can't read these arguments back, or reads them in another form, so terrafound set them in "
+                  "state to the configured value. They exist only in state, name the same object in another form (an "
+                  "ARN for a name), or, for `tags`, the live `tags_all` already matched, so nothing in the cloud "
+                  "changes.", ""]
         lines += [f"- `{a}`: {', '.join(f'`{k}`' for k in sorted(v))}" for a, v in sorted(state_edits.items())]
         lines.append("")
     if outputs:

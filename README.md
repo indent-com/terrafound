@@ -30,7 +30,7 @@ few lookups.
    - Your own list, passed via `--ids`.
    - Prior output passed via `--from`. `Refreshing state... [id=...]` lines in old CI logs give
      exact IDs; old state files and plan JSON work as well.
-   - Rules for about 90 resource types whose ID can be derived directly from config (such as a
+   - Rules for about 110 resource types whose ID can be derived directly from config (such as a
      bucket name, a role name, or `role/policy_arn`).
    - Read-only AWS API calls, like finding a subnet by VPC and CIDR or a KMS key by alias. A few
      Datadog and Vercel resource types are also covered.
