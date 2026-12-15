@@ -102,10 +102,6 @@ def variable_decls(root: Path) -> dict[str, tuple[str | None, str, int]]:
     return out
 
 
-def _is_override(f: Path) -> bool:
-    return f.name == "override.tf" or f.name.endswith("_override.tf")
-
-
 def missing_variable(name: str, decl: tuple[str | None, str, int] | None, why: str) -> Blocked:
     t, file, line = decl or (None, "?", 0)
     return Blocked("missing_variable", file, line, f"`var.{name}`{f' (type `{t}`)' if t else ''} has no value, and {why}.",
