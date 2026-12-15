@@ -84,7 +84,13 @@ def cmd_rebuild(ns: argparse.Namespace) -> int:
     tf.init()
     local_refs = locals_index(tf.root, tf.workdir / "tf-data")
     drop_leftover_sentinels(tf)
-    var_sentinels, plan_err = ({}, None) if ns.no_probe_vars else _sentinel_missing_vars(tf, out)
+    var_sentinels, plan_err, var_blocked = ({}, None, []) if ns.no_probe_vars else _sentinel_missing_vars(tf, out)
+    if var_blocked:
+        findings += var_blocked
+        md = write(out, summarize({}), {}, {}, {}, {}, ns.tf, blocked=findings, state_path=tf.state_path,
+                   notes=_notes(tf))
+        log.warn(f"{len(var_blocked)} required variable(s) need a value before terrafound can plan; see {md}")
+        return preflight.EXIT_BLOCKED
     resolutions: dict[str, Resolution] = {}
     sources: dict[str, str] = {}
     imported: dict[str, str] = {}
@@ -310,17 +316,22 @@ def _first_plan(tf: Terraform, planfile: Path, err: TerraformError, harvested: d
 
 EXIT_NOTHING_IMPORTED = 5
 
+_DECL = re.compile(r'variable "([^"]+)"')
 _MISSING_VAR = re.compile(r'variable "([^"]+)"')
 
 
-def _sentinel_missing_vars(tf: Terraform, out: Path) -> tuple[dict[str, str], TerraformError | None]:
+def _sentinel_missing_vars(tf: Terraform, out: Path) -> tuple[dict[str, str], TerraformError | None, list]:
     """Required root variables with no value (typically HCP Terraform workspace variables that are
     gone with the workspace) get a sentinel value, so the plan runs and the real value can be read
-    back later from whatever resource it was written to. Also returns the plan error, if the plan
-    fails for any other reason."""
+    back later from whatever resource it was written to. Only string variables are probed: a
+    made-up number, bool or collection can change counts and conditions. The others, and strings
+    whose validation rejects the probe, come back as blocked items. Also returns the plan error,
+    if the plan fails for any other reason."""
+    decls = preflight.variable_decls(tf.root)
     sentinels: dict[str, str] = {}
+    blocked: dict[str, preflight.Blocked] = {}
     err = None
-    for _ in range(3):
+    for _ in range(6):
         try:
             tf.plan(out / "vars-check.tfplan", refresh=False)
             err = None
@@ -329,16 +340,26 @@ def _sentinel_missing_vars(tf: Terraform, out: Path) -> tuple[dict[str, str], Te
             err = e
             missing = [m.group(1) for d in e.diagnostics if "No value for required variable" in d.summary
                        for m in [_MISSING_VAR.search(d.detail)] if m]
-            if not missing:
-                break
-            for name in missing:
-                if name in sentinels:
+            rejected = [m.group(1) for d in e.diagnostics if d.summary == "Invalid value for variable"
+                        for m in [_DECL.search(d.code or "")] if m and m.group(1) in sentinels]
+            for name in rejected:
+                tf.var_args.remove(f"-var={name}={sentinels.pop(name)}")
+                blocked[name] = preflight.missing_variable(
+                    name, decls.get(name), "its validation rule rejects the value terrafound probes with")
+            new = [n for n in missing if n not in sentinels and n not in blocked]
+            for name in new:
+                t = (decls.get(name) or (None,))[0]
+                if t not in (None, "string"):
+                    blocked[name] = preflight.missing_variable(
+                        name, decls.get(name), "terrafound only probes string variables")
                     continue
                 sentinels[name] = f"TFNDVAR{len(sentinels):02d}" + re.sub(r"[^A-Za-z0-9]", "", name)[:24]
                 tf.var_args.append(f"-var={name}={sentinels[name]}")
+            if not rejected and not any(n in sentinels for n in new):
+                break
     if sentinels:
         log.info(f"{len(sentinels)} required variables have no value; probing for them: {', '.join(sorted(sentinels))}")
-    return sentinels, err
+    return sentinels, err, list(blocked.values())
 
 
 def _recover_vars(tf: Terraform, out: Path, sentinels: dict[str, str]) -> dict:

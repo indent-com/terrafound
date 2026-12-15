@@ -51,6 +51,7 @@ class Diagnostic:
     line: int | None
     context: str | None = None  # e.g. 'resource "aws_route_table_association" "private"'
     unknown_refs: list[str] = field(default_factory=list)  # traversals the diagnostic says are unknown
+    code: str | None = None  # first line of the source snippet
 
     def __str__(self) -> str:
         where = f" ({self.address})" if self.address else ""
@@ -301,6 +302,7 @@ def parse_json_stream(stdout: str) -> list[Diagnostic]:
                 context=snip.get("context"),
                 unknown_refs=[v["traversal"] for v in snip.get("values") or []
                               if "known only after apply" in v.get("statement", "") and v.get("traversal")],
+                code=snip.get("code"),
             )
         )
     return out

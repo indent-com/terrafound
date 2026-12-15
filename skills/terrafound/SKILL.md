@@ -111,8 +111,11 @@ rebuild (never point a `backend` at anything from it), then run `rebuild` again.
   this directory was deployed as.
 - `lookup_scope`: lookups ran in one account. Check the IDs found for resources on that provider,
   or rebuild with `--profile` for its account.
-- Missing variables: list the unrecovered ones to the user. Names built from them will be wrong
-  until they supply the values.
+- `missing_variable`: a required variable terrafound can't probe (it only probes strings, and only
+  when the variable's validation accepts the probe). Ask the user for the value and pass it with
+  `--var`.
+- Missing variables that were probed but not recovered: list them to the user. Names built from
+  them will be wrong until they supply the values.
 
 ## Multiple workspaces
 

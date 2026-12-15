@@ -78,6 +78,28 @@ def _is_override(f: Path) -> bool:
     return f.name == "override.tf" or f.name.endswith("_override.tf")
 
 
+_VARIABLE = re.compile(r'(?m)^[ \t]*variable[ \t]+"([^"]+)"[ \t]*\{')
+
+
+def variable_decls(root: Path) -> dict[str, tuple[str | None, str, int]]:
+    """Root module variables: name -> (type expression or None, file, line)."""
+    out: dict[str, tuple[str | None, str, int]] = {}
+    for f in sorted(root.glob("*.tf")):
+        text = strip_comments(f.read_text(errors="replace"))
+        for m in _VARIABLE.finditer(text):
+            body, _ = block_body(text, m.end() - 1)
+            t = re.search(r"(?m)^[ \t]*type[ \t]*=[ \t]*(.+?)[ \t]*$", body)
+            out[m.group(1)] = (re.sub(r"\s+", "", t.group(1)) if t else None, f.name, _line(text, m.start()))
+    return out
+
+
+def missing_variable(name: str, decl: tuple[str | None, str, int] | None, why: str) -> Blocked:
+    t, file, line = decl or (None, "?", 0)
+    return Blocked("missing_variable", file, line, f"`var.{name}`{f' (type `{t}`)' if t else ''} has no value, and {why}.",
+                   f"Pass it with `--var {name}=...` or `--var-file`; ask the user for the value the workspace used.",
+                   True)
+
+
 def check(root: Path, workspace: str | None = None) -> list[Blocked]:
     out: list[Blocked] = []
     root = root.resolve()

@@ -75,7 +75,7 @@ def write(out_dir: Path, summary: dict, resolutions: dict[str, Resolution], loca
     if blocked:
         lines += ["## Blocked", "",
                   "Fix these first, usually with a temporary `*_override.tf` in the root module that you remove "
-                  "afterwards." + (" terrafound stopped before `init` because of the items marked **stops the run**."
+                  "afterwards." + (" terrafound stopped early because of the items marked **stops the run**."
                                    if any(b.fatal for b in blocked) else ""), ""]
         for b in blocked:
             where = f"{b.file}:{b.line}" if b.line else b.file
