@@ -340,7 +340,9 @@ def _sentinel_missing_vars(tf: Terraform, out: Path) -> tuple[dict[str, str], Te
             err = e
             missing = [m.group(1) for d in e.diagnostics if "No value for required variable" in d.summary
                        for m in [_MISSING_VAR.search(d.detail)] if m]
+            # Only root-module declarations: a child module's variable can share the name.
             rejected = [m.group(1) for d in e.diagnostics if d.summary == "Invalid value for variable"
+                        and d.filename and "/" not in d.filename
                         for m in [_DECL.search(d.code or "")] if m and m.group(1) in sentinels]
             for name in rejected:
                 tf.var_args.remove(f"-var={name}={sentinels.pop(name)}")

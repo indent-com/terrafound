@@ -96,7 +96,7 @@ ambiguous matches, and judging whether the final plan is safe.
 ## Fixing blocked items
 
 Exit code 6 means the report has a **Blocked** section: problems in the configuration, each with
-its file and line. Items marked "stops the run" stopped terrafound before `init`. Fix each one,
+its file and line. Items marked "stops the run" stopped terrafound early (before `init`, or before planning for variables). Fix each one,
 usually with a temporary `zz_terrafound_fix_override.tf` in the root module that you delete after the
 rebuild (never point a `backend` at anything from it), then run `rebuild` again.
 

@@ -1,8 +1,9 @@
 """Problems terrafound can predict from the configuration before the first plan.
 
 Each finding names the file and line and suggests a fix; the agent applies it (usually with a
-temporary `*_override.tf`). `fatal` findings stop the run before `init`, because `init` or the
-plan would fail or hang on them; the rest are reported and make `rebuild` exit non-zero.
+temporary `*_override.tf`). `fatal` findings stop the run early (before `init`, or before the first
+plan for variables that need a value), because `init` or the plan would fail or hang on them; the
+rest are reported and make `rebuild` exit non-zero.
 """
 
 from __future__ import annotations
@@ -82,15 +83,27 @@ _VARIABLE = re.compile(r'(?m)^[ \t]*variable[ \t]+"([^"]+)"[ \t]*\{')
 
 
 def variable_decls(root: Path) -> dict[str, tuple[str | None, str, int]]:
-    """Root module variables: name -> (type expression or None, file, line)."""
+    """Root module variables: name -> (type expression or None, file, line). Like Terraform, override
+    files (`override.tf`, `*_override.tf`) apply after the others and only replace what they set."""
     out: dict[str, tuple[str | None, str, int]] = {}
-    for f in sorted(root.glob("*.tf")):
+    files = sorted(root.glob("*.tf"), key=lambda f: (_is_override(f), f.name))
+    for f in files:
         text = strip_comments(f.read_text(errors="replace"))
         for m in _VARIABLE.finditer(text):
             body, _ = block_body(text, m.end() - 1)
             t = re.search(r"(?m)^[ \t]*type[ \t]*=[ \t]*(.+?)[ \t]*$", body)
-            out[m.group(1)] = (re.sub(r"\s+", "", t.group(1)) if t else None, f.name, _line(text, m.start()))
+            typ = re.sub(r"\s+", "", t.group(1)) if t else None
+            name = m.group(1)
+            if _is_override(f) and name in out:
+                prev = out[name]
+                out[name] = (typ or prev[0], prev[1], prev[2])
+            else:
+                out[name] = (typ, f.name, _line(text, m.start()))
     return out
+
+
+def _is_override(f: Path) -> bool:
+    return f.name == "override.tf" or f.name.endswith("_override.tf")
 
 
 def missing_variable(name: str, decl: tuple[str | None, str, int] | None, why: str) -> Blocked:

@@ -119,3 +119,13 @@ def test_variable_decls_read_types_and_lines(tmp_path):
     assert got["flags"] == ("map(bool)", "variables.tf", 12)
     assert got["sizes"][0].startswith("list(")
     assert "commented" not in got
+
+
+def test_override_files_apply_last_and_only_replace_what_they_set(tmp_path):
+    from terrafound.preflight import variable_decls
+
+    (tmp_path / "a_override.tf").write_text('variable "n" {\n  description = "x"\n}\nvariable "m" {\n  type = number\n}\n')
+    (tmp_path / "variables.tf").write_text('variable "n" {\n  type = number\n}\nvariable "m" {\n  type = string\n}\n')
+    got = variable_decls(tmp_path)
+    assert got["n"] == ("number", "variables.tf", 1)
+    assert got["m"] == ("number", "variables.tf", 4)
