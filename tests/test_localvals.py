@@ -146,7 +146,19 @@ def test_single_changed_string_in_a_set_is_recovered():
 
 
 def test_two_changed_elements_that_cant_be_told_apart_are_reported():
-    plan = {"resource_changes": [change("aws_x.a", {"args": ["p=one", "q=two"]}, {"args": ["p=SENT", "q=SENT"]})]}
+    plan = {"resource_changes": [change("aws_x.a", {"args": ["one", "two"]}, {"args": ["S1", "S2"]})]}
     unaligned = {}
-    assert scan(plan, {"k": "SENT"}, unaligned) == {}
-    assert unaligned == {"k": {"aws_x.a.args.0", "aws_x.a.args.1"}}
+    assert scan(plan, {"a": "S1", "b": "S2"}, unaligned) == {}
+    assert unaligned == {"a": {"aws_x.a.args.0"}, "b": {"aws_x.a.args.1"}}
+
+
+def test_several_probed_strings_pair_up_by_their_surrounding_text():
+    plan = {"resource_changes": [change("aws_cf.d", {"aliases": ["example.com", "www.example.com"]},
+                                        {"aliases": ["SENT", "www.SENT"]})]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"example.com": {"aws_cf.d.aliases.0", "aws_cf.d.aliases.1"}}}
+
+
+def test_drift_in_a_sibling_value_doesnt_block_pairing():
+    plan = {"resource_changes": [change("aws_x.a", {"c": [{"image": "v1", "env": "live"}]},
+                                        {"c": [{"image": "v2", "env": "SENT"}]})]}
+    assert scan(plan, {"k": "SENT"}) == {"k": {"live": {"aws_x.a.c.0.env"}}}

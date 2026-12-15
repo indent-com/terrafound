@@ -147,24 +147,52 @@ def _at(x: object, path: tuple) -> object:
 _UNALIGNED = object()
 
 
-def _match_element(before: list, after: list, k: int, needles: list[str]) -> int | None:
-    """Index of the element of `before` that corresponds to `after[k]`. Lists and sets look the
-    same in plan JSON, and a set can reorder when a value changes, so position isn't trusted.
-    A candidate must have changed (it isn't in `after`) and agree with `after[k]` on every value
-    that doesn't contain a probe. Only a single candidate is accepted."""
-    elem = after[k]
-    fixed = [(p, v) for p, v in _leaves(elem) if not (isinstance(v, str) and any(n in v for n in needles))]
-    cands = [j for j, b in enumerate(before)
-             if b not in after and all(_at(b, p) == v for p, v in fixed)]
-    return cands[0] if len(cands) == 1 else None
+def _fits(live: object, leaf: str, needles: list[str]) -> bool:
+    """Whether `live` can be the real value behind `leaf`: same text around the probe."""
+    s = next((n for n in needles if n in leaf), None)
+    if s is None or not isinstance(live, str):
+        return False
+    pre, _, suf = leaf.partition(s)
+    return s not in suf and live.startswith(pre) and live.endswith(suf) and len(live) >= len(pre) + len(suf)
 
 
-def _live_at(before: object, after: object, path: tuple, needles: list[str]) -> object:
+def _pair_elements(before: list, after: list, needles: list[str]) -> dict[int, int]:
+    """Pair changed elements of `after` that contain probes with elements of `before`. Lists and
+    sets look the same in plan JSON, and a set can reorder when a value changes, so position isn't
+    trusted. A candidate must have changed (it isn't in `after`) and have the same text around
+    every probe. Agreement on the other values narrows it further when that leaves a candidate (a
+    sibling value can be drifting). Pairs are accepted only when unique, removing paired elements
+    from the other candidate lists until nothing changes."""
+    changed = [j for j, b in enumerate(before) if b not in after]
+    cands: dict[int, list[int]] = {}
+    for k, elem in enumerate(after):
+        leaves = list(_leaves(elem))
+        probed = [(p, v) for p, v in leaves if isinstance(v, str) and any(n in v for n in needles)]
+        if not probed:
+            continue
+        fixed = [(p, v) for p, v in leaves if (p, v) not in probed]
+        c = [j for j in changed if all(_fits(_at(before[j], p), v, needles) for p, v in probed)]
+        agree = [j for j in c if all(_at(before[j], p) == v for p, v in fixed)]
+        cands[k] = agree or c
+    pairs: dict[int, int] = {}
+    while True:
+        new = {k: c[0] for k, c in cands.items() if k not in pairs and len(c) == 1}
+        if not new:
+            return pairs
+        pairs.update(new)
+        taken = set(pairs.values())
+        cands = {k: (c if k in pairs else [j for j in c if j not in taken]) for k, c in cands.items()}
+
+
+def _live_at(before: object, after: object, path: tuple, needles: list[str], cache: dict) -> object:
     for k in path:
         if isinstance(after, list):
             if not isinstance(before, list) or not isinstance(k, int):
                 return None
-            j = _match_element(before, after, k, needles)
+            key = (id(before), id(after))
+            if key not in cache:
+                cache[key] = _pair_elements(before, after, needles)
+            j = cache[key].get(k)
             if j is None:
                 return _UNALIGNED
             before, after = before[j], after[k]
@@ -181,6 +209,7 @@ def scan(plan: dict, needles: dict, unaligned: dict | None = None) -> dict:
     element can't be told apart are added to `unaligned` (key -> {where, ...}) instead."""
     out: dict = {}
     all_needles = list(needles.values())
+    cache: dict = {}
     for rc in plan.get("resource_changes", []):
         ch = rc.get("change") or {}
         before, after = ch.get("before"), ch.get("after")
@@ -192,7 +221,7 @@ def scan(plan: dict, needles: dict, unaligned: dict | None = None) -> dict:
             for key, s in needles.items():
                 if s not in leaf:
                     continue
-                live = _live_at(before, after, path, all_needles)
+                live = _live_at(before, after, path, all_needles, cache)
                 where = f"{rc['address']}.{'.'.join(map(str, path))}"
                 if live is _UNALIGNED:
                     if unaligned is not None:
